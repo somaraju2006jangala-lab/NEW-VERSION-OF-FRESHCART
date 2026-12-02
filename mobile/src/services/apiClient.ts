@@ -167,10 +167,9 @@ async function executeRequest<T = any>(
         continue;
       }
 
-      // Attempt automatic LAN auto-heal ONLY in __DEV__ when primary URL is not a production HTTPS domain
+      // Attempt automatic LAN auto-heal when primary URL is not a production HTTPS domain
       if (
         isNetworkIssue &&
-        IS_DEV &&
         !options.disableAutoHeal &&
         !isProductionHttpsUrl(baseUrl)
       ) {
@@ -197,19 +196,32 @@ async function executeRequest<T = any>(
             const rawFallback = await fallbackRes.text();
             const parsedFallback = parseJsonResponse(fallbackRes, rawFallback);
             if (
-              fallbackRes.ok &&
               !parsedFallback.isHtml &&
               !parsedFallback.isInvalidJson &&
               parsedFallback.json &&
+              fallbackRes.status < 500 &&
               (cleanEndpoint !== '/api/health' || parsedFallback.json?.database !== 'disconnected')
             ) {
               if (IS_DEV) {
                 console.log(`[ApiClient Auto-Heal] Switched active backend URL to ${candidateBase}`);
               }
               await setApiBaseUrl(candidateBase);
+              if (!fallbackRes.ok) {
+                const errorMsg =
+                  parsedFallback.json?.error ||
+                  parsedFallback.json?.message ||
+                  `HTTP ${fallbackRes.status}: Request failed`;
+                const httpErr: any = new Error(errorMsg);
+                httpErr.status = fallbackRes.status;
+                httpErr.data = parsedFallback.json;
+                throw httpErr;
+              }
               return parsedFallback.json as T;
             }
           } catch (fallbackErr: any) {
+            if (fallbackErr?.status && fallbackErr.status < 500) {
+              throw fallbackErr;
+            }
             if (IS_DEV) {
               console.warn(`[ApiClient Auto-Heal] Fallback ${candidateBase} unreachable:`, fallbackErr?.message || fallbackErr);
             }
@@ -829,11 +841,17 @@ export const customerApi = {
     return request('/api/cart', { token });
   },
 
-  async saveCartItem(token: string, productId: string, quantity: number) {
+  async saveCartItem(
+    token: string,
+    productId: string,
+    quantity: number,
+    selectedPackSize?: string,
+    selectedPrice?: number
+  ) {
     return request('/api/cart/items', {
       method: 'POST',
       token,
-      body: { productId, quantity },
+      body: { productId, quantity, selectedPackSize, selectedPrice },
     });
   },
 

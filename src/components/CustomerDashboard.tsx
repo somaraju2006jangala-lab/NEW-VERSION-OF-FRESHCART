@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
+import { PaymentApiService } from '../services/paymentApiService';
 import { CartItem, Product, CustomerAddress, CustomerOrder } from '../types';
 import { formatINR } from '../utils/currency';
 import {
@@ -468,6 +469,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     onClick={() => {
                       setActiveTab('cart');
                       setShowDashboardMenu(false);
+                      PaymentApiService.warmUpRazorpayBackend().catch(() => {});
                     }}
                     className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[12px] transition-all cursor-pointer ${
                       activeTab === 'cart' ? 'freshcart-dropdown-item-active' : 'freshcart-dropdown-item text-slate-100'

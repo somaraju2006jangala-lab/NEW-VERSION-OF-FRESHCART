@@ -28,14 +28,25 @@ const app = express();
 // Disable x-powered-by header
 app.disable('x-powered-by');
 
-// Global CORS & Preflight handling for Android, iOS, Expo Go, Web & curl
+// Global CORS & Preflight handling for Android, iOS, Expo Go, Mobile Web & curl
 app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin && origin !== 'null') {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-vercel-matched-path'
+    'Origin, X-Requested-With, Content-Type, Authorization, Accept, Cache-Control, Pragma, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-client-platform, x-client, x-vercel-matched-path'
   );
+  if (req.headers['access-control-request-private-network'] === 'true' || req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  res.setHeader('Access-Control-Max-Age', '86400');
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
@@ -58,9 +69,14 @@ app.use((req, res, next) => {
 
 // Root & Health Check Endpoints
 app.get(['/', '/health', '/api/health'], async (_req: Request, res: Response) => {
+  if (!isMySqlConnected()) {
+    await connectMySql().catch(() => false);
+  }
   let productCount = 0;
   try {
-    productCount = await getProductsCountFromDb();
+    if (isMySqlConnected()) {
+      productCount = await getProductsCountFromDb();
+    }
   } catch {
     // ignore
   }
@@ -91,7 +107,7 @@ app.use('/api', (req: Request, res: Response) => {
 });
 
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = '::';
+const HOST = process.env.HOST || '0.0.0.0';
 
 async function startServer() {
   console.log('🔄 Initializing TiDB Cloud MySQL connection pool...');
@@ -108,7 +124,7 @@ async function startServer() {
     const currentLanIp = detectLanIp();
     console.log('====================================================================');
     console.log('🚀 FreshCart Backend API Server running successfully');
-    console.log(`📍 Listening on: [::]:${PORT} (Dual-Stack IPv4 & IPv6 enabled)`);
+    console.log(`📍 Listening on: ${HOST}:${PORT} (LAN network accessible)`);
     console.log(`🌐 Local LAN Access: http://${currentLanIp}:${PORT}`);
     console.log(`🔗 Health Check: http://localhost:${PORT}/api/health`);
     console.log('====================================================================');

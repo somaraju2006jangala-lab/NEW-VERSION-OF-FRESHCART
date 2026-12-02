@@ -45,13 +45,24 @@ function backendApiPlugin(): Plugin {
     void connectMySql().catch(() => {});
 
     middlewares.use((req: any, res: any, next: any) => {
-      // Universal CORS headers for Android Expo Go, iOS, Web & curl
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      // Universal CORS headers for Android Expo Go, iOS, Mobile Browser LAN, Web & curl
+      const origin = req.headers?.origin;
+      if (origin && origin !== 'null') {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+      } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Accept, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-client-platform, x-client, x-vercel-matched-path'
+        'Origin, X-Requested-With, Content-Type, Authorization, Accept, Cache-Control, Pragma, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-client-platform, x-client, x-vercel-matched-path'
       );
+      if (req.headers?.['access-control-request-private-network'] === 'true' || req.method === 'OPTIONS') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+      res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         res.statusCode = 204;
         res.end();
@@ -125,6 +136,12 @@ export default defineConfig(({ mode }) => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+    preview: {
+      host: '0.0.0.0',
+      port: 3000,
+      cors: true,
+      allowedHosts: true,
     },
     build: {
       chunkSizeWarningLimit: 1200,

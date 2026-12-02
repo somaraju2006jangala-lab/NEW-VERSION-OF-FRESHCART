@@ -154,6 +154,13 @@ export function getDefaultApiUrl(): string {
         return cleanProdUrl;
       }
     }
+    // On mobile web browsers accessing a LAN build/preview, align API host with browser LAN IP
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location) {
+      const hostname = (window.location.hostname || '').trim().toLowerCase();
+      if (hostname && isPrivateLanHost(hostname)) {
+        return `http://${hostname}:${DEFAULT_PORT}`;
+      }
+    }
     if (cleanEnvUrl) {
       const envHost = extractHostname(cleanEnvUrl);
       if (envHost && (Platform.OS === 'web' || !isLoopbackHost(envHost))) {
@@ -171,6 +178,9 @@ export function getDefaultApiUrl(): string {
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location) {
     const hostname = (window.location.hostname || '').trim().toLowerCase();
     if (hostname && !isLoopbackHost(hostname) && !isTunnelHost(hostname)) {
+      return `http://${hostname}:${DEFAULT_PORT}`;
+    }
+    if (hostname && isLoopbackHost(hostname)) {
       return `http://${hostname}:${DEFAULT_PORT}`;
     }
     if (cleanEnvUrl && !isTunnelHost(extractHostname(cleanEnvUrl))) {
@@ -201,7 +211,13 @@ export function getDefaultApiUrl(): string {
  * Returns ordered, unique candidate dev URLs for LAN auto-heal fallback in __DEV__ mode.
  */
 export function getCandidateDevUrls(): string[] {
-  if (!IS_DEV) return [];
+  const isWebLanOrigin =
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    Boolean(window.location?.hostname) &&
+    isPrivateLanHost(window.location.hostname);
+
+  if (!IS_DEV && !isWebLanOrigin) return [];
 
   const candidates: string[] = [];
   const pushUnique = (url?: string | null) => {
@@ -211,6 +227,7 @@ export function getCandidateDevUrls(): string[] {
     const host = extractHostname(clean);
     if (!host || isTunnelHost(host)) return;
     if (Platform.OS !== 'web' && isLoopbackHost(host)) return;
+    if (isWebLanOrigin && isLoopbackHost(host)) return;
     if (!candidates.includes(clean)) {
       candidates.push(clean);
     }
@@ -350,8 +367,16 @@ export async function getApiBaseUrl(): Promise<string> {
         return cachedBaseUrl;
       }
 
-      // Never allow loopback saved URLs on native devices
-      if (Platform.OS !== 'web' && isLoopbackHost(savedHost)) {
+      const browserHost =
+        Platform.OS === 'web' && typeof window !== 'undefined' && window.location
+          ? (window.location.hostname || '').trim().toLowerCase()
+          : '';
+
+      // Never allow loopback saved URLs on native devices or on non-loopback LAN web browsers
+      if (
+        isLoopbackHost(savedHost) &&
+        (Platform.OS !== 'web' || (browserHost && !isLoopbackHost(browserHost)))
+      ) {
         cachedBaseUrl = defaultUrl;
         await AsyncStorage.setItem(STORAGE_API_URL_KEY, cachedBaseUrl);
         return cachedBaseUrl;
@@ -374,14 +399,21 @@ export async function getApiBaseUrl(): Promise<string> {
         return cachedBaseUrl;
       }
 
-      // In dev mode on physical devices, invalidate stale LAN IPs when Metro/LAN IP changes
-      if (IS_DEV && Platform.OS !== 'web' && isPrivateLanHost(savedHost)) {
-        const dynamicHost = getDevServerHost();
-        const activeHost = dynamicHost || DEFAULT_LAN_IP;
-        if (activeHost && savedHost !== activeHost.toLowerCase()) {
+      // Invalidate stale LAN IPs on native devices and on mobile LAN browsers when host/Wi-Fi IP changes
+      if (isPrivateLanHost(savedHost)) {
+        if (Platform.OS === 'web' && browserHost && isPrivateLanHost(browserHost) && savedHost !== browserHost) {
           cachedBaseUrl = defaultUrl;
           await AsyncStorage.setItem(STORAGE_API_URL_KEY, cachedBaseUrl);
           return cachedBaseUrl;
+        }
+        if (IS_DEV && Platform.OS !== 'web') {
+          const dynamicHost = getDevServerHost();
+          const activeHost = dynamicHost || DEFAULT_LAN_IP;
+          if (activeHost && savedHost !== activeHost.toLowerCase()) {
+            cachedBaseUrl = defaultUrl;
+            await AsyncStorage.setItem(STORAGE_API_URL_KEY, cachedBaseUrl);
+            return cachedBaseUrl;
+          }
         }
       }
 

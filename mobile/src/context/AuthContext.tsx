@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Customer, AuthorizedAdmin, AuthorizedEmployee } from '../types';
 import { authApi, cleanErrorMessage } from '../services/apiClient';
@@ -89,12 +89,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     restoreSession();
   }, []);
 
-  const setActivePortal = async (portal: PortalType) => {
+  const setActivePortal = useCallback(async (portal: PortalType) => {
     setActivePortalState(portal);
     try {
       await AsyncStorage.setItem(STORAGE_PORTAL_KEY, portal);
     } catch {}
-  };
+  }, []);
 
   const loginAdmin = async (identifier: string, pass: string) => {
     try {
@@ -245,26 +245,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await setActivePortal('selection');
   };
 
+  const contextValue = useMemo<AuthContextType>(
+    () => ({
+      activePortal,
+      setActivePortal,
+      currentAdmin,
+      currentEmployee,
+      currentCustomer,
+      adminToken,
+      employeeToken,
+      customerToken,
+      isLoading,
+      loginAdmin,
+      loginEmployee,
+      loginCustomer,
+      registerCustomer,
+      logout,
+      updateCustomerProfile,
+    }),
+    [
+      activePortal,
+      setActivePortal,
+      currentAdmin,
+      currentEmployee,
+      currentCustomer,
+      adminToken,
+      employeeToken,
+      customerToken,
+      isLoading,
+    ]
+  );
+
   return (
-    <AuthContext.Provider
-      value={{
-        activePortal,
-        setActivePortal,
-        currentAdmin,
-        currentEmployee,
-        currentCustomer,
-        adminToken,
-        employeeToken,
-        customerToken,
-        isLoading,
-        loginAdmin,
-        loginEmployee,
-        loginCustomer,
-        registerCustomer,
-        logout,
-        updateCustomerProfile,
-      }}
-    >
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

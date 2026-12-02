@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { formatINR } from '../utils/currency';
 import { useLanguage } from '../context/LanguageContext';
 import { DEFAULT_DELIVERY_RULES, getApplicableDeliveryChargeRule } from '../services/settingsService';
-import { loadRazorpaySdk } from '../utils/razorpayLoader';
+import { loadRazorpaySdk, preloadRazorpaySdk, observeRazorpayCheckoutReady } from '../utils/razorpayLoader';
 import { PaymentApiService } from '../services/paymentApiService';
 import {
   CheckCircle,
@@ -202,6 +202,22 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  // Preload Razorpay Checkout.js safely while customer reviews delivery/summary details
+  useEffect(() => {
+    preloadRazorpaySdk();
+  }, []);
+
+  // Background readiness check (never blocks selecting Razorpay or UI navigation)
+  useEffect(() => {
+    if (checkoutStep === 'payment' && selectedPaymentMethod === 'razorpay') {
+      PaymentApiService.ensureRazorpayBackendReady({
+        background: true,
+        maxWaitMs: 45000,
+        probeTimeoutMs: 10000,
+      }).catch(() => false);
+    }
+  }, [checkoutStep, selectedPaymentMethod]);
+
   // Switching between COD and Razorpay resets active flags cleanly
   const handleSelectPaymentMethod = (method: 'razorpay' | 'cod') => {
     setSelectedPaymentMethod(method);
@@ -311,26 +327,34 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
 
     try {
-      // 1. Ensure Razorpay SDK is loaded
-      const isLoaded = await loadRazorpaySdk();
-      if (!isLoaded || typeof window.Razorpay !== 'function') {
-        throw new Error('Unable to load Razorpay payment SDK. Please verify your internet connection.');
-      }
+      const payClickT0 = performance.now();
 
-      // 2. Prepare customer details
+      // 1. Reuse recent healthy check (0ms) or active in-flight warm-up (<=1500ms); never block 65s
+      await PaymentApiService.prepareForFastCheckout(1500);
+
+      // 2. Prepare customer details & attempt identifier
       const customerName = recipientName.trim() || currentUser?.name || 'Customer';
       const customerEmail = recipientEmail.trim() || currentUser?.email || 'customer@freshcart.com';
       const customerPhone = recipientPhone.trim() || currentUser?.phone || '9876543210';
 
-      // 3. Unique payment attempt identifier for backend idempotency & retry tracking
       const attemptOrderId = paymentAttemptCount === 0
         ? formattedOrderId
         : `${formattedOrderId}-R${paymentAttemptCount}`;
 
       console.log(`[Checkout] Initiating payment attempt: ${attemptOrderId} (Base: ${formattedOrderId})`);
 
-      // 4. Request server-calculated Razorpay Order ID from backend
-      const rzpOrderResponse = await PaymentApiService.createOrder({
+      // 3. Load Razorpay Checkout.js (if not already preloaded) IN PARALLEL with server order creation
+      const sdkStart = performance.now();
+      let sdkLoadMs = 0;
+      const sdkPromise = loadRazorpaySdk().then((loaded) => {
+        sdkLoadMs = Math.round(performance.now() - sdkStart);
+        if (!loaded || typeof window.Razorpay !== 'function') {
+          throw new Error('Unable to load Razorpay payment SDK. Please verify your internet connection.');
+        }
+        return loaded;
+      });
+
+      const orderPromise = PaymentApiService.createOrder({
         freshcart_order_id: attemptOrderId,
         items: items.map((it) => ({
           id: it.product.id,
@@ -348,6 +372,8 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         },
       });
 
+      const [, rzpOrderResponse] = await Promise.all([sdkPromise, orderPromise]);
+
       if (!rzpOrderResponse || !rzpOrderResponse.razorpay_order_id) {
         throw new Error('Failed to obtain verified payment order from server.');
       }
@@ -358,7 +384,19 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       // 5. Draft order payload - preserving base FreshCart order ID and authoritative total!
       const authoritativeOrderTotal = (rzpOrderResponse.authoritativeTotal !== undefined && rzpOrderResponse.authoritativeTotal !== null && Number(rzpOrderResponse.authoritativeTotal) > 0)
         ? Number(rzpOrderResponse.authoritativeTotal)
-        : total;
+        : Number(rzpOrderResponse.amount || 0);
+      const expectedPaise = Math.round(total * 100);
+      const returnedPaise = Number(rzpOrderResponse.amount_in_paise) || Math.round(authoritativeOrderTotal * 100);
+
+      if (
+        expectedPaise <= 0 ||
+        Math.round(authoritativeOrderTotal * 100) !== expectedPaise ||
+        returnedPaise !== expectedPaise
+      ) {
+        throw new Error(
+          `Payment amount mismatch: FreshCart payable total is ₹${total}, but payment gateway returned ₹${authoritativeOrderTotal}.`
+        );
+      }
 
       const orderDraftPayload: CustomerOrder = {
         id: formattedOrderId,
@@ -485,7 +523,20 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       });
 
       activeRzpInstanceRef.current = rzpInstance;
+      const openStart = performance.now();
+      observeRazorpayCheckoutReady(payClickT0, {
+        ...PaymentApiService.getLastDiagnostics(),
+        sdkLoadMs,
+      });
       rzpInstance.open();
+      const checkoutOpenMs = Math.round(performance.now() - openStart);
+      const perfDiag = PaymentApiService.getLastDiagnostics();
+      console.log('[RazorpayPerf][Web] Checkout opened:', {
+        ...perfDiag,
+        sdkLoadMs,
+        checkoutOpenMs,
+        totalPayToUiMs: Math.round(performance.now() - payClickT0),
+      });
     } catch (err: any) {
       console.error('[Razorpay] Launch error:', err);
       setIsSubmitting(false);

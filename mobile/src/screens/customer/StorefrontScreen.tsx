@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense } from 'react';
 import {
   View,
   Text,
@@ -37,10 +37,17 @@ import { customerApi, cleanErrorMessage } from '../../services/apiClient';
 import { invalidateCachedBaseUrl } from '../../config/api';
 import { Header } from '../../components/common/Header';
 import { Product } from '../../types';
-import { ProductDetailModal } from './ProductDetailModal';
-import { CustomerAuthModal } from './CustomerAuthModal';
-import { AssistantModal } from './AssistantModal';
 import { ProductImageCarousel } from '../../components/carousel/ProductImageCarousel';
+
+const ProductDetailModal = React.lazy(() =>
+  import('./ProductDetailModal').then((m) => ({ default: m.ProductDetailModal }))
+);
+const CustomerAuthModal = React.lazy(() =>
+  import('./CustomerAuthModal').then((m) => ({ default: m.CustomerAuthModal }))
+);
+const AssistantModal = React.lazy(() =>
+  import('./AssistantModal').then((m) => ({ default: m.AssistantModal }))
+);
 
 const CATEGORIES = [
   { id: 'all', name: 'All Aisles', slug: 'all' },
@@ -147,7 +154,7 @@ export const StorefrontScreen: React.FC<StorefrontScreenProps> = ({
   onBackToSelection,
 }) => {
   const { currentCustomer } = useAuth();
-  const { cart, addToCart, updateQuantity, itemCount, subtotal } = useCart();
+  const { cart, addToCart, updateQuantity, syncCartWithCatalog, itemCount, subtotal } = useCart();
 
   const [products, setProducts] = useState<Product[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -183,6 +190,7 @@ export const StorefrontScreen: React.FC<StorefrontScreenProps> = ({
       if (!isMountedRef.current) return;
       if (Array.isArray(data)) {
         setProducts(data);
+        syncCartWithCatalog(data);
         setLoadError(null);
         setHasMore(false);
       }
@@ -563,32 +571,40 @@ export const StorefrontScreen: React.FC<StorefrontScreenProps> = ({
         </View>
       </TouchableOpacity>
 
-      {/* Modals */}
-      <ProductDetailModal
-        product={selectedProduct}
-        visible={!!selectedProduct}
-        onClose={() => setSelectedProduct(null)}
-        onOpenCart={onOpenCart}
-      />
+      {/* Lazy-mounted Modals so closed modals do not block Storefront boot or Fast Refresh */}
+      <Suspense fallback={null}>
+        {!!selectedProduct && (
+          <ProductDetailModal
+            product={selectedProduct}
+            visible={!!selectedProduct}
+            onClose={() => setSelectedProduct(null)}
+            onOpenCart={onOpenCart}
+          />
+        )}
 
-      <CustomerAuthModal
-        visible={showAuthModal}
-        onClose={() => setShowAuthModal(false)}
-      />
+        {showAuthModal && (
+          <CustomerAuthModal
+            visible={showAuthModal}
+            onClose={() => setShowAuthModal(false)}
+          />
+        )}
 
-      <AssistantModal
-        visible={showAssistantModal}
-        onClose={() => setShowAssistantModal(false)}
-        onNavigateToCart={() => {
-          setShowAssistantModal(false);
-          onOpenCart();
-        }}
-        onSelectProduct={(product) => {
-          setShowAssistantModal(false);
-          setSelectedProduct(product);
-        }}
-        catalogProducts={products}
-      />
+        {showAssistantModal && (
+          <AssistantModal
+            visible={showAssistantModal}
+            onClose={() => setShowAssistantModal(false)}
+            onNavigateToCart={() => {
+              setShowAssistantModal(false);
+              onOpenCart();
+            }}
+            onSelectProduct={(product) => {
+              setShowAssistantModal(false);
+              setSelectedProduct(product);
+            }}
+            catalogProducts={products}
+          />
+        )}
+      </Suspense>
     </SafeAreaView>
   );
 };

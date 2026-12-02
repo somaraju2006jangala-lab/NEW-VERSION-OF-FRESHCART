@@ -2673,7 +2673,10 @@ export async function upsertOrderInDb(orderData: any): Promise<boolean> {
     paymentMethod.toUpperCase() === 'COD' ||
     paymentMethod === 'Cash on Delivery';
   const paymentStatus = orderData.paymentStatus || (isCodMethod ? 'PENDING_COLLECTION' : 'PENDING');
-  const paymentId = orderData.paymentId || `PAY-${orderId.replace(/[^a-zA-Z0-9]/g, '')}-${Date.now().toString().slice(-4)}`;
+  const paymentId =
+    orderData.paymentId ||
+    orderData.razorpayPaymentId ||
+    `PAY-${orderId.replace(/[^a-zA-Z0-9]/g, '')}-${Date.now().toString().slice(-4)}`;
 
   const connection = await pool.getConnection();
   try {
@@ -2872,7 +2875,11 @@ export async function upsertOrderInDb(orderData: any): Promise<boolean> {
     );
 
     const effectivePaymentMethod =
-      paymentMethod === 'UPI' ? 'UPI' : (paymentMethod === 'RAZORPAY' ? 'RAZORPAY' : 'COD');
+      paymentMethod === 'UPI'
+        ? 'UPI'
+        : paymentMethod === 'RAZORPAY' || paymentMethod.toLowerCase().includes('razorpay')
+        ? 'RAZORPAY'
+        : 'COD';
 
     if (existingPayments.length > 0) {
       await connection.query(

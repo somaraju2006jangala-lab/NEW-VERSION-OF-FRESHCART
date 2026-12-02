@@ -326,14 +326,25 @@ export function requireStaffRole(
 
 export const apiRouter = express.Router();
 
-// Cross-Origin Resource Sharing (CORS) support for multi-device and deployed access
+// Cross-Origin Resource Sharing (CORS) support for multi-device, mobile browser LAN, and deployed access
 apiRouter.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin && origin !== 'null') {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-client-platform, x-client, x-vercel-matched-path'
+    'Origin, X-Requested-With, Content-Type, Authorization, Accept, Cache-Control, Pragma, x-customer-id, x-admin-role, x-admin-token, x-staff-token, x-auth-token, x-client-platform, x-client, x-vercel-matched-path'
   );
+  if (req.headers['access-control-request-private-network'] === 'true' || req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  res.setHeader('Access-Control-Max-Age', '86400');
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
@@ -3927,24 +3938,271 @@ apiRouter.post('/api/settings', async (req: Request, res: Response) => {
 // RAZORPAY PAYMENT GATEWAY ENDPOINTS (TEST & PRODUCTION INTEGRATION)
 // =============================================================================
 
-const RAZORPAY_BACKEND_URL = (
-  process.env.RAZORPAY_BACKEND_URL ||
-  'https://razorpaysample.onrender.com/api'
-).replace(/\/$/, '');
+function getServerRazorpayBackendUrl(): string {
+  return (
+    process.env.RAZORPAY_BACKEND_URL ||
+    'https://razorpaysample.onrender.com/api'
+  ).replace(/\/$/, '');
+}
+
+interface PendingPaymentRecord {
+  attemptOrderId: string;
+  baseOrderId: string;
+  razorpayOrderId: string;
+  expectedRupees: number;
+  expectedPaise: number;
+  rzpOrderAmountPaise: number;
+  currency: string;
+  items: any[];
+  appliedCoupon: string | null;
+  createdAt: number;
+}
+
+interface VerifiedPaymentReceiptRecord {
+  freshcartOrderId: string;
+  baseOrderId: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  verifiedRupees: number;
+  verifiedPaise: number;
+  currency: string;
+  verifiedAt: string;
+}
+
+const pendingRazorpayOrders = new Map<string, PendingPaymentRecord>();
+const verifiedPaymentReceipts = new Map<string, VerifiedPaymentReceiptRecord>();
+const activePaymentVerifications = new Set<string>();
+
+/**
+ * Authoritatively computes subtotal, discount, delivery charge, and payable total in INR and paise
+ * from MySQL product prices, pack sizes, coupon rules, and delivery settings.
+ */
+async function computeAuthoritativeOrderTotals(
+  items: any[],
+  appliedCoupon?: string | null
+): Promise<{
+  validatedItems: any[];
+  calculatedSubtotal: number;
+  calculatedDiscount: number;
+  calculatedDeliveryCharge: number;
+  authoritativeTotal: number;
+  authoritativeAmountInPaise: number;
+}> {
+  const tStart = Date.now();
+  let calculatedSubtotal = 0;
+  const validatedItems: any[] = [];
+
+  const uniqueProductIds = Array.from(
+    new Set(
+      items
+        .map((item) => {
+          const prod = item.product || item;
+          return String(prod.id || prod.product_id || item.id || '').trim();
+        })
+        .filter(Boolean)
+    )
+  );
+  const hasCoupon = Boolean(appliedCoupon && typeof appliedCoupon === 'string' && appliedCoupon.trim());
+
+  // Parallelize all product, coupon, and settings lookups into a single concurrent DB batch
+  const [productLookupEntries, couponsResult, settingsResult] = await Promise.all([
+    Promise.all(
+      uniqueProductIds.map(async (id) => {
+        try {
+          return [id, await findProductInDb(id)] as const;
+        } catch {
+          return [id, null] as const;
+        }
+      })
+    ),
+    hasCoupon ? getCouponsFromDb().catch(() => []) : Promise.resolve([]),
+    getSettingsFromDb().catch(() => null),
+  ]);
+  const productMap = new Map(productLookupEntries);
+
+  for (const item of items) {
+    const prod = item.product || item;
+    const prodId = String(prod.id || prod.product_id || item.id || '').trim();
+    const qty = Math.max(1, Number(item.quantity) || 1);
+    const clientSelectedPrice = item.selectedPrice !== undefined ? Number(item.selectedPrice) : undefined;
+    const clientPrice = Number(prod.price ?? item.price);
+    const requestedPackSize = String(item.selectedPackSize || '').trim();
+    const requestedUnit = String(item.unit || prod.unit || '').trim();
+    let unitPrice = Number.isFinite(clientSelectedPrice) ? Number(clientSelectedPrice) : clientPrice;
+    let dbPriceInfo: any = null;
+
+    if (prodId) {
+      const dbProduct = productMap.get(prodId) || null;
+      if (dbProduct) {
+        const normReqSize = requestedPackSize.toLowerCase();
+        if (normReqSize && Array.isArray(dbProduct.packSizes)) {
+          const matchedPack = dbProduct.packSizes.find(
+            (p: any) => String(p.size || '').trim().toLowerCase() === normReqSize
+          );
+          if (matchedPack && typeof matchedPack.price === 'number' && matchedPack.price > 0) {
+            unitPrice = matchedPack.price;
+          } else if (typeof dbProduct.price === 'number' && dbProduct.price > 0) {
+            unitPrice = dbProduct.price;
+          }
+        } else if (
+          Array.isArray(dbProduct.packSizes) &&
+          Number.isFinite(Number(unitPrice)) &&
+          Number(unitPrice) > 0
+        ) {
+          const matchedPackByPrice = dbProduct.packSizes.find(
+            (p: any) =>
+              p.isAvailable !== false &&
+              typeof p.price === 'number' &&
+              Math.round(p.price * 100) === Math.round(Number(unitPrice) * 100)
+          );
+          if (matchedPackByPrice) {
+            unitPrice = matchedPackByPrice.price;
+          } else if (typeof dbProduct.price === 'number' && dbProduct.price > 0) {
+            unitPrice = dbProduct.price;
+          }
+        } else if (typeof dbProduct.price === 'number' && dbProduct.price > 0) {
+          unitPrice = dbProduct.price;
+        }
+
+        dbPriceInfo = {
+          dbPrice: dbProduct.price,
+          dbUnit: dbProduct.unit,
+          dbPackSizes: dbProduct.packSizes,
+        };
+      }
+    }
+
+    console.log('[Server Payment] Resolved item pricing:', {
+      productId: prodId,
+      productName: prod.title || item.title || item.name || 'Grocery Item',
+      quantity: qty,
+      selectedPackSize: requestedPackSize || null,
+      selectedPrice: clientSelectedPrice ?? null,
+      price: Number.isFinite(clientPrice) ? clientPrice : null,
+      unit: requestedUnit || null,
+      ...dbPriceInfo,
+      authoritativeUnitPrice: unitPrice,
+    });
+
+    calculatedSubtotal += unitPrice * qty;
+    validatedItems.push({
+      id: prodId || '',
+      name: prod.title || item.title || item.name || 'Grocery Item',
+      qty,
+      price: unitPrice,
+      selectedPackSize: requestedPackSize || undefined,
+    });
+  }
+
+  calculatedSubtotal = Math.round(calculatedSubtotal * 100) / 100;
+
+  let calculatedDiscount = 0;
+  if (hasCoupon) {
+    const activeCoupon = couponsResult.find(
+      (c: any) => c.code.toUpperCase() === appliedCoupon!.trim().toUpperCase() && c.isActive
+    );
+    if (activeCoupon && calculatedSubtotal >= (Number(activeCoupon.minOrderAmount) || 0)) {
+      calculatedDiscount = Math.round((calculatedSubtotal * activeCoupon.discountPercentage) / 100);
+    }
+  }
+
+  let calculatedDeliveryCharge = 40;
+  const rules = settingsResult?.deliveryChargeRules || [];
+  if (rules.length > 0 && calculatedSubtotal > 0) {
+    const sortedRules = [...rules].sort((a: any, b: any) => b.minOrderAmount - a.minOrderAmount);
+    const matchedRule = sortedRules.find((r: any) => calculatedSubtotal >= r.minOrderAmount);
+    if (matchedRule) {
+      calculatedDeliveryCharge = Number(matchedRule.deliveryCharge);
+    }
+  }
+  console.log(`[Server Payment Telemetry] Parallel DB calculation completed in ${Date.now() - tStart}ms`);
+
+  const authoritativeTotal = Math.max(
+    0,
+    Math.round((calculatedSubtotal - calculatedDiscount + calculatedDeliveryCharge) * 100) / 100
+  );
+  const authoritativeAmountInPaise = Math.round(authoritativeTotal * 100);
+
+  return {
+    validatedItems,
+    calculatedSubtotal,
+    calculatedDiscount,
+    calculatedDeliveryCharge,
+    authoritativeTotal,
+    authoritativeAmountInPaise,
+  };
+}
+
+/**
+ * Normalizes a gateway amount (either INR rupees or paise) into integer paise using explicit paise
+ * field first, falling back to comparison against expectedPaise without double conversion.
+ */
+function resolveGatewayAmountInPaise(
+  rawAmount: any,
+  rawPaise: any,
+  expectedPaise: number,
+  expectedRupees: number
+): number {
+  if (rawPaise !== undefined && rawPaise !== null && Number.isFinite(Number(rawPaise)) && Number(rawPaise) > 0) {
+    return Math.round(Number(rawPaise));
+  }
+  if (rawAmount === undefined || rawAmount === null || !Number.isFinite(Number(rawAmount)) || Number(rawAmount) <= 0) {
+    return 0;
+  }
+  const num = Number(rawAmount);
+  // If expectedPaise differs from expectedRupees (i.e. expected > ₹0) and rawAmount already matches paise
+  if (expectedPaise > 0 && Math.round(num) === expectedPaise && Math.round(expectedRupees) !== expectedPaise) {
+    return Math.round(num);
+  }
+  return Math.round(num * 100);
+}
 
 /**
  * GET /api/payment/health
- * Probes the Razorpay backend service health.
+ * Probes the Razorpay backend service health honestly (never masks cold-start failures as ready).
  */
-apiRouter.get(['/api/payment/health', '/payment/health'], async (_req: Request, res: Response) => {
+apiRouter.get(['/api/payment/health', '/payment/health'], async (req: Request, res: Response) => {
+  const requestedTimeout = Number(req.query?.timeoutMs);
+  const timeoutMs = Number.isFinite(requestedTimeout)
+    ? Math.min(Math.max(Math.round(requestedTimeout), 2000), 30000)
+    : 12000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
-    const response = await fetch(`${RAZORPAY_BACKEND_URL}/health`, {
-      signal: AbortSignal.timeout(10000),
+    const response = await fetch(`${getServerRazorpayBackendUrl()}/health`, {
+      method: 'GET',
+      signal: controller.signal,
     });
-    const data = await response.json().catch(() => ({ status: 'online' }));
-    sendJson(res, 200, { success: true, backend: data });
-  } catch {
-    sendJson(res, 200, { success: true, status: 'ready', notice: 'Render backend warm-up standby' });
+    const data: any = await response.json().catch(() => null);
+    const healthStatus = String(data?.status || '').toLowerCase();
+    const isHealthy = response.ok && (healthStatus === 'healthy' || healthStatus === 'ok');
+
+    if (isHealthy) {
+      sendJson(res, 200, { success: true, ready: true, backend: data });
+      return;
+    }
+
+    sendJson(res, 503, {
+      success: false,
+      ready: false,
+      status: 'starting',
+      upstreamStatus: response.status,
+      backend: data,
+      error: `Razorpay backend is waking up or unavailable (HTTP ${response.status}).`,
+    });
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    sendJson(res, 503, {
+      success: false,
+      ready: false,
+      status: 'starting',
+      error: isAbort
+        ? `Razorpay backend health check timed out after ${timeoutMs}ms (cold start in progress).`
+        : (err?.message || 'Unable to reach Razorpay backend health endpoint.'),
+    });
+  } finally {
+    clearTimeout(timeoutId);
   }
 });
 
@@ -3968,108 +4226,77 @@ apiRouter.post(['/api/payment/create-order', '/payment/create-order'], async (re
       return;
     }
 
-    // 1. Authoritative server-side price calculation
-    let calculatedSubtotal = 0;
-    const validatedItems: any[] = [];
+    const routeStartedAt = Date.now();
+    // 1. Authoritative server-side price, coupon, delivery, and paise calculation
+    const dbStartAt = Date.now();
+    const {
+      validatedItems,
+      calculatedSubtotal,
+      calculatedDiscount,
+      calculatedDeliveryCharge,
+      authoritativeTotal,
+      authoritativeAmountInPaise,
+    } = await computeAuthoritativeOrderTotals(items, appliedCoupon);
+    const dbLookupMs = Date.now() - dbStartAt;
 
-    for (const item of items) {
-      const qty = Math.max(1, Number(item.quantity) || 1);
-      let unitPrice = Number(item.price);
-
-      // Verify price against MySQL product record if available
-      if (item.id) {
-        try {
-          const dbProduct = await findProductInDb(String(item.id));
-          if (dbProduct && typeof dbProduct.price === 'number' && dbProduct.price > 0) {
-            unitPrice = dbProduct.price;
-          }
-        } catch {
-          // If product lookup in DB is not available, use verified item price
-        }
-      }
-
-      calculatedSubtotal += unitPrice * qty;
-      validatedItems.push({
-        id: item.id || '',
-        name: item.title || item.name || 'Grocery Item',
-        qty,
-        price: unitPrice,
-      });
-    }
-
-    calculatedSubtotal = Math.round(calculatedSubtotal * 100) / 100;
-
-    // 2. Authoritative server-side coupon discount calculation
-    let calculatedDiscount = 0;
-    if (appliedCoupon && typeof appliedCoupon === 'string') {
-      try {
-        const coupons = await getCouponsFromDb();
-        const activeCoupon = coupons.find(
-          (c) => c.code.toUpperCase() === appliedCoupon.trim().toUpperCase() && c.isActive
-        );
-        if (activeCoupon) {
-          calculatedDiscount = Math.round((calculatedSubtotal * activeCoupon.discountPercentage) / 100);
-        }
-      } catch {
-        // Fallback discount calculation
-      }
-    }
-
-    // 3. Authoritative server-side delivery charge calculation
-    let calculatedDeliveryCharge = 40;
-    try {
-      const settings = await getSettingsFromDb();
-      const rules = settings?.deliveryChargeRules || [];
-      if (rules.length > 0 && calculatedSubtotal > 0) {
-        const sortedRules = [...rules].sort((a: any, b: any) => b.minOrderAmount - a.minOrderAmount);
-        const matchedRule = sortedRules.find((r: any) => calculatedSubtotal >= r.minOrderAmount);
-        if (matchedRule) {
-          calculatedDeliveryCharge = Number(matchedRule.deliveryCharge);
-        }
-      }
-    } catch {
-      // Use default 40
-    }
-
-    // 4. Server-verified authoritative final payable amount in INR
-    const authoritativeTotal = Math.max(
-      0,
-      Math.round((calculatedSubtotal - calculatedDiscount + calculatedDeliveryCharge) * 100) / 100
-    );
+    const baseOrderId = freshcart_order_id.replace(/-R\d+$/, '');
 
     console.log(
-      `[Server Payment] Authoritative total for ${freshcart_order_id}: Subtotal=₹${calculatedSubtotal}, Discount=₹${calculatedDiscount}, Delivery=₹${calculatedDeliveryCharge} => Total=₹${authoritativeTotal} INR`
+      `[Server Payment] Create order ${freshcart_order_id}: Subtotal=₹${calculatedSubtotal}, Discount=₹${calculatedDiscount}, Delivery=₹${calculatedDeliveryCharge} => Expected=₹${authoritativeTotal} (${authoritativeAmountInPaise} paise) INR`
     );
 
-    // 5. Call Razorpay backend service
+    // Prevent creating a new payment attempt for an order that is already verified PAID
+    if (verifiedPaymentReceipts.has(baseOrderId)) {
+      sendJson(res, 409, {
+        success: false,
+        alreadyPaid: true,
+        error: `Order ${baseOrderId} has already been paid and verified.`,
+      });
+      return;
+    }
+
+    // 2. Call Razorpay backend service (with cold-start 502/503/504 retry tolerance)
     const customerInfo = {
       name: (customer?.name || 'Customer').trim(),
       email: (customer?.email || 'customer@freshcart.com').trim(),
       phone: (customer?.phone || '9876543210').trim(),
     };
 
-    const rzpResponse = await fetch(`${RAZORPAY_BACKEND_URL}/orders/create`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        freshcart_order_id,
-        amount: authoritativeTotal,
-        currency: 'INR',
-        customer: customerInfo,
-        items: validatedItems,
-        notes: {
-          delivery_address: deliveryAddress || '',
-          applied_coupon: appliedCoupon || '',
-          calculated_subtotal: calculatedSubtotal,
-          calculated_delivery: calculatedDeliveryCharge,
-          calculated_discount: calculatedDiscount,
-        },
-      }),
-      signal: AbortSignal.timeout(90000),
+    const gatewayStartAt = Date.now();
+    let rzpResponse!: Awaited<ReturnType<typeof fetch>>;
+    const orderCreateBody = JSON.stringify({
+      freshcart_order_id,
+      amount: authoritativeTotal,
+      currency: 'INR',
+      customer: customerInfo,
+      items: validatedItems,
+      notes: {
+        delivery_address: deliveryAddress || '',
+        applied_coupon: appliedCoupon || '',
+        calculated_subtotal: calculatedSubtotal,
+        calculated_delivery: calculatedDeliveryCharge,
+        calculated_discount: calculatedDiscount,
+      },
     });
 
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      rzpResponse = await fetch(`${getServerRazorpayBackendUrl()}/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: orderCreateBody,
+        signal: AbortSignal.timeout(attempt === 0 ? 45000 : 60000),
+      });
+      if ((rzpResponse.status === 502 || rzpResponse.status === 503 || rzpResponse.status === 504) && attempt < 2) {
+        console.warn(`[Server Payment] Gateway waking up during create-order (HTTP ${rzpResponse.status}). Retrying attempt ${attempt + 1}...`);
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      break;
+    }
+    const razorpayGatewayMs = Date.now() - gatewayStartAt;
+
     const rzpData = await rzpResponse.json();
-    if (!rzpResponse.ok || !rzpData.success) {
+    if (!rzpResponse.ok || !rzpData.success || !rzpData.data?.razorpay_order_id) {
       sendJson(res, rzpResponse.status || 500, {
         success: false,
         error: rzpData.error || 'Failed to create payment order with Razorpay gateway.',
@@ -4077,11 +4304,66 @@ apiRouter.post(['/api/payment/create-order', '/payment/create-order'], async (re
       return;
     }
 
+    const rzpOrderAmountPaise = resolveGatewayAmountInPaise(
+      rzpData.data.amount,
+      rzpData.data.amount_in_paise,
+      authoritativeAmountInPaise,
+      authoritativeTotal
+    );
+    const rzpCurrency = String(rzpData.data.currency || 'INR').toUpperCase();
+
+    if (
+      authoritativeAmountInPaise <= 0 ||
+      rzpOrderAmountPaise !== authoritativeAmountInPaise ||
+      rzpCurrency !== 'INR'
+    ) {
+      console.error('[Server Payment] Gateway order amount/currency mismatch:', {
+        freshcart_order_id,
+        razorpay_order_id: rzpData.data.razorpay_order_id,
+        expectedPaise: authoritativeAmountInPaise,
+        rzpOrderAmountPaise,
+        currency: rzpCurrency,
+      });
+      sendJson(res, 400, {
+        success: false,
+        error: `Razorpay order amount mismatch (expected ${authoritativeAmountInPaise} paise INR, gateway returned ${rzpOrderAmountPaise} paise ${rzpCurrency}).`,
+      });
+      return;
+    }
+
+    const pendingRecord: PendingPaymentRecord = {
+      attemptOrderId: freshcart_order_id,
+      baseOrderId,
+      razorpayOrderId: rzpData.data.razorpay_order_id,
+      expectedRupees: authoritativeTotal,
+      expectedPaise: authoritativeAmountInPaise,
+      rzpOrderAmountPaise,
+      currency: rzpCurrency,
+      items,
+      appliedCoupon: appliedCoupon || null,
+      createdAt: Date.now(),
+    };
+    pendingRazorpayOrders.set(rzpData.data.razorpay_order_id, pendingRecord);
+    pendingRazorpayOrders.set(freshcart_order_id, pendingRecord);
+
+    const totalServerMs = Date.now() - routeStartedAt;
+    console.log(
+      `[Server Payment Telemetry] create-order ${freshcart_order_id}: dbLookupMs=${dbLookupMs}ms, razorpayGatewayMs=${razorpayGatewayMs}ms, totalMs=${totalServerMs}ms`
+    );
+
     sendJson(res, 200, {
       success: true,
+      timings: {
+        dbLookupMs,
+        razorpayGatewayMs,
+        totalMs: totalServerMs,
+      },
       data: {
         ...rzpData.data,
+        amount: authoritativeTotal,
+        amount_in_paise: authoritativeAmountInPaise,
         authoritativeTotal,
+        currency: 'INR',
       },
     });
   } catch (err: any) {
@@ -4095,36 +4377,137 @@ apiRouter.post(['/api/payment/create-order', '/payment/create-order'], async (re
 
 /**
  * POST /api/payment/verify
- * Authoritatively verifies Razorpay HMAC-SHA256 signature with the backend.
- * ONLY marks order as CONFIRMED and PAID upon authoritative cryptographic verification.
+ * Authoritatively verifies Razorpay HMAC-SHA256 signature, order IDs, currency, and captured
+ * amount in paise against server-stored authoritative order totals.
+ * Prevents duplicate verification and updates FreshCart order to PAID exactly once.
  */
 apiRouter.post(['/api/payment/verify', '/payment/verify'], async (req: Request, res: Response) => {
-  try {
-    const { freshcart_order_id, razorpay_order_id, razorpay_payment_id, razorpay_signature, orderData } = req.body || {};
+  const {
+    freshcart_order_id,
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    expectedAmountInPaise,
+    expectedCurrency,
+    orderData,
+  } = req.body || {};
 
-    if (!freshcart_order_id || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      sendJson(res, 400, {
+  if (!freshcart_order_id || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    sendJson(res, 400, {
+      success: false,
+      error: 'Missing required payment verification parameters (order_id, payment_id, signature).',
+    });
+    return;
+  }
+
+  const cleanAttemptId = String(freshcart_order_id).trim();
+  const cleanRzpOrderId = String(razorpay_order_id).trim();
+  const cleanRzpPaymentId = String(razorpay_payment_id).trim();
+  const cleanSignature = String(razorpay_signature).trim();
+  const baseOrderId = String(orderData?.id || cleanAttemptId.replace(/-R\d+$/, '')).trim();
+
+  // 1. Duplicate / concurrent verification guard
+  if (activePaymentVerifications.has(cleanRzpPaymentId) || activePaymentVerifications.has(cleanRzpOrderId)) {
+    sendJson(res, 409, {
+      success: false,
+      error: 'Payment verification is already in progress.',
+    });
+    return;
+  }
+
+  const existingReceipt =
+    verifiedPaymentReceipts.get(cleanRzpPaymentId) ||
+    verifiedPaymentReceipts.get(cleanRzpOrderId) ||
+    verifiedPaymentReceipts.get(baseOrderId);
+
+  if (existingReceipt) {
+    console.warn('[Server Payment] Duplicate verification blocked:', {
+      freshcart_order_id: cleanAttemptId,
+      baseOrderId,
+      razorpay_order_id: cleanRzpOrderId,
+      razorpay_payment_id: cleanRzpPaymentId,
+      alreadyVerifiedPaymentId: existingReceipt.razorpayPaymentId,
+    });
+    sendJson(res, 409, {
+      success: false,
+      alreadyVerified: true,
+      error: `Duplicate verification rejected: order ${baseOrderId} is already paid and verified (${existingReceipt.razorpayPaymentId}).`,
+    });
+    return;
+  }
+
+  // Also check MySQL so server restarts cannot allow duplicate verification of an already-PAID order
+  try {
+    const existingDbOrder = await findOrderInDb(baseOrderId);
+    if (
+      existingDbOrder &&
+      (existingDbOrder.paymentStatus === 'PAID' || existingDbOrder.paymentStatus === 'COMPLETED')
+    ) {
+      console.warn('[Server Payment] Duplicate DB verification blocked for already-PAID order:', {
+        baseOrderId,
+        razorpay_payment_id: cleanRzpPaymentId,
+        existingPaymentId: existingDbOrder.paymentId,
+      });
+      sendJson(res, 409, {
         success: false,
-        error: 'Missing required payment verification parameters (order_id, payment_id, signature).',
+        alreadyVerified: true,
+        error: `Order ${baseOrderId} is already marked PAID in database.`,
       });
       return;
     }
+  } catch {
+    // Continue if DB check transients
+  }
 
-    // 1. Authoritative verification with Razorpay backend
-    const verifyRes = await fetch(`${RAZORPAY_BACKEND_URL}/payments/verify`, {
+  activePaymentVerifications.add(cleanRzpPaymentId);
+  activePaymentVerifications.add(cleanRzpOrderId);
+
+  try {
+    // 2. Local server-side HMAC-SHA256 verification if RAZORPAY_KEY_SECRET is set on this server
+    const serverKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (serverKeySecret) {
+      const expectedSig = crypto
+        .createHmac('sha256', serverKeySecret)
+        .update(`${cleanRzpOrderId}|${cleanRzpPaymentId}`)
+        .digest('hex');
+
+      const sigBuf = Buffer.from(cleanSignature, 'utf8');
+      const expBuf = Buffer.from(expectedSig, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        console.warn('[Server Payment] Local HMAC signature mismatch:', {
+          freshcart_order_id: cleanAttemptId,
+          razorpay_order_id: cleanRzpOrderId,
+          razorpay_payment_id: cleanRzpPaymentId,
+        });
+        sendJson(res, 400, {
+          success: false,
+          error: 'Payment cryptographic signature verification failed.',
+        });
+        return;
+      }
+    }
+
+    // 3. Authoritative verification with Razorpay backend service
+    const verifyRes = await fetch(`${getServerRazorpayBackendUrl()}/payments/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        freshcart_order_id,
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
+        freshcart_order_id: cleanAttemptId,
+        razorpay_order_id: cleanRzpOrderId,
+        razorpay_payment_id: cleanRzpPaymentId,
+        razorpay_signature: cleanSignature,
       }),
       signal: AbortSignal.timeout(30000),
     });
 
-    const verifyData = await verifyRes.json();
+    const verifyData = await verifyRes.json().catch(() => ({}));
     if (!verifyRes.ok || !verifyData.success || !verifyData.data?.verified) {
+      console.warn('[Server Payment] Gateway signature verification failed:', {
+        freshcart_order_id: cleanAttemptId,
+        razorpay_order_id: cleanRzpOrderId,
+        razorpay_payment_id: cleanRzpPaymentId,
+        status: verifyRes.status,
+      });
       sendJson(res, 400, {
         success: false,
         error: verifyData.error || 'Payment cryptographic signature verification failed.',
@@ -4132,44 +4515,190 @@ apiRouter.post(['/api/payment/verify', '/payment/verify'], async (req: Request, 
       return;
     }
 
-    // 2. Mark order as CONFIRMED and PAID in MySQL
+    const vData = verifyData.data;
+
+    // 4. Verify returned order & payment IDs and currency
+    if (vData.razorpay_order_id && String(vData.razorpay_order_id).trim() !== cleanRzpOrderId) {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Verified Razorpay order ID does not match checkout order ID.',
+      });
+      return;
+    }
+    if (vData.razorpay_payment_id && String(vData.razorpay_payment_id).trim() !== cleanRzpPaymentId) {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Verified Razorpay payment ID does not match checkout payment ID.',
+      });
+      return;
+    }
+    if (vData.freshcart_order_id && String(vData.freshcart_order_id).trim() !== cleanAttemptId) {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Verified FreshCart order reference mismatch.',
+      });
+      return;
+    }
+
+    const reqExpectedCurrency = String(expectedCurrency || 'INR').toUpperCase();
+    const verifiedCurrency = String(vData.currency || 'INR').toUpperCase();
+    if (verifiedCurrency !== 'INR' || verifiedCurrency !== reqExpectedCurrency) {
+      console.warn('[Server Payment] Currency mismatch:', {
+        freshcart_order_id: cleanAttemptId,
+        razorpay_order_id: cleanRzpOrderId,
+        razorpay_payment_id: cleanRzpPaymentId,
+        expectedCurrency: reqExpectedCurrency,
+        actualCurrency: verifiedCurrency,
+      });
+      sendJson(res, 400, {
+        success: false,
+        error: `Currency mismatch: expected INR, received ${verifiedCurrency}.`,
+      });
+      return;
+    }
+
+    // 5. Determine authoritative expected amount in paise (server-stored pending order -> MySQL recomputation)
+    const pendingRecord =
+      pendingRazorpayOrders.get(cleanRzpOrderId) ||
+      pendingRazorpayOrders.get(cleanAttemptId);
+
+    let expectedRupees = 0;
+    let expectedPaise = 0;
+    let rzpOrderAmountPaise = 0;
+
+    if (pendingRecord) {
+      expectedRupees = pendingRecord.expectedRupees;
+      expectedPaise = pendingRecord.expectedPaise;
+      rzpOrderAmountPaise = pendingRecord.rzpOrderAmountPaise;
+    } else if (Array.isArray(orderData?.items) && orderData.items.length > 0) {
+      const recomputed = await computeAuthoritativeOrderTotals(
+        orderData.items,
+        orderData.couponCode || orderData.appliedCoupon || null
+      );
+      expectedRupees = recomputed.authoritativeTotal;
+      expectedPaise = recomputed.authoritativeAmountInPaise;
+    }
+
+    // Also validate client-supplied expectedAmountInPaise if provided
+    if (
+      expectedAmountInPaise !== undefined &&
+      expectedAmountInPaise !== null &&
+      expectedPaise > 0 &&
+      Math.round(Number(expectedAmountInPaise)) !== expectedPaise
+    ) {
+      console.warn('[Server Payment] Client vs Server expected amount mismatch:', {
+        freshcart_order_id: cleanAttemptId,
+        razorpay_order_id: cleanRzpOrderId,
+        razorpay_payment_id: cleanRzpPaymentId,
+        serverExpectedPaise: expectedPaise,
+        clientExpectedPaise: Math.round(Number(expectedAmountInPaise)),
+      });
+      sendJson(res, 400, {
+        success: false,
+        error: `Order amount tampered or mismatched (server expected ${expectedPaise} paise, client reported ${Math.round(Number(expectedAmountInPaise))} paise).`,
+      });
+      return;
+    }
+
+    if (expectedPaise <= 0) {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Unable to determine authoritative order amount for payment verification.',
+      });
+      return;
+    }
+
+    // Extract actual captured payment amount in paise (check raw Razorpay payload if returned, or verified amount)
+    const rawCapturedPaise =
+      vData.amount_in_paise ??
+      vData.payment_details?.amount ??
+      vData.raw_payload?.amount;
+    const actualPaise = resolveGatewayAmountInPaise(
+      vData.amount,
+      rawCapturedPaise,
+      expectedPaise,
+      expectedRupees
+    );
+
+    const amountMatches =
+      actualPaise > 0 &&
+      actualPaise === expectedPaise &&
+      (rzpOrderAmountPaise <= 0 || rzpOrderAmountPaise === expectedPaise);
+
+    console.log('[Server Payment] Verification result:', {
+      freshcart_order_id: cleanAttemptId,
+      baseOrderId,
+      razorpay_order_id: cleanRzpOrderId,
+      razorpay_payment_id: cleanRzpPaymentId,
+      expectedPaise,
+      rzpOrderAmountPaise: rzpOrderAmountPaise || expectedPaise,
+      actualPaise,
+      currency: verifiedCurrency,
+      verified: Boolean(vData.verified && amountMatches),
+    });
+
+    if (!amountMatches) {
+      sendJson(res, 400, {
+        success: false,
+        error: `Payment amount mismatch: expected ₹${expectedRupees} (${expectedPaise} paise), captured ₹${(actualPaise / 100).toFixed(2)} (${actualPaise} paise).`,
+      });
+      return;
+    }
+
+    const verifiedTotalRupees = Math.round((actualPaise / 100) * 100) / 100;
+    const verifiedAt = new Date().toISOString();
+
+    // Record verification receipt atomically before persisting order to block replays
+    const receipt: VerifiedPaymentReceiptRecord = {
+      freshcartOrderId: cleanAttemptId,
+      baseOrderId,
+      razorpayOrderId: cleanRzpOrderId,
+      razorpayPaymentId: cleanRzpPaymentId,
+      verifiedRupees: verifiedTotalRupees,
+      verifiedPaise: actualPaise,
+      currency: verifiedCurrency,
+      verifiedAt,
+    };
+    verifiedPaymentReceipts.set(cleanRzpPaymentId, receipt);
+    verifiedPaymentReceipts.set(cleanRzpOrderId, receipt);
+    verifiedPaymentReceipts.set(baseOrderId, receipt);
+
+    // 6. Mark order as CONFIRMED and PAID in MySQL exactly once
+    let orderSaved = false;
+    let savedOrder: any = null;
     if (orderData && orderData.id) {
-      const rawVerifiedAmount = verifyData.data?.amount;
-      const expectedTotal = Number(orderData.total) > 0 ? Number(orderData.total) : 0;
-      let verifiedTotal = expectedTotal;
-
-      if (rawVerifiedAmount !== undefined && rawVerifiedAmount !== null && Number(rawVerifiedAmount) > 0) {
-        const numAmount = Number(rawVerifiedAmount);
-        // Razorpay API amounts may be in paise (100 paise = 1 INR) or rupees.
-        // If returned amount is 100x the expected order total, convert paise to rupees exactly once.
-        if (expectedTotal > 0 && Math.round(numAmount) === Math.round(expectedTotal * 100)) {
-          verifiedTotal = Math.round((numAmount / 100) * 100) / 100;
-        } else {
-          verifiedTotal = numAmount;
-        }
-      }
-
       const confirmedOrder = {
         ...orderData,
-        total: verifiedTotal > 0 ? verifiedTotal : orderData.total,
+        id: orderData.id,
+        total: verifiedTotalRupees,
         status: 'CONFIRMED',
         paymentMethod: 'Online Payment (Razorpay)',
         paymentStatus: 'PAID',
-        razorpayOrderId: razorpay_order_id,
-        razorpayPaymentId: razorpay_payment_id,
-        transactionId: verifyData.data.transaction_id || razorpay_payment_id,
-        verifiedAt: new Date().toISOString(),
+        paymentId: cleanRzpPaymentId,
+        razorpayOrderId: cleanRzpOrderId,
+        razorpayPaymentId: cleanRzpPaymentId,
+        transactionId: vData.transaction_id || cleanRzpPaymentId,
+        verifiedAt,
       };
-      await upsertOrderInDb(confirmedOrder).catch((e) => {
+      orderSaved = await upsertOrderInDb(confirmedOrder).catch((e) => {
         console.warn('[Server Payment] Warning: Failed to upsert confirmed order in DB:', e.message);
+        return false;
       });
+      if (orderSaved) {
+        savedOrder = confirmedOrder;
+      }
     }
 
     sendJson(res, 200, {
       success: true,
       data: {
-        ...verifyData.data,
-        verifiedTotal: verifyData.data?.amount || orderData?.total,
+        ...vData,
+        amount: verifiedTotalRupees,
+        amount_in_paise: actualPaise,
+        verifiedTotal: verifiedTotalRupees,
+        currency: verifiedCurrency,
+        orderSaved,
+        order: savedOrder,
       },
       message: 'Payment verified successfully and order confirmed.',
     });
@@ -4179,6 +4708,9 @@ apiRouter.post(['/api/payment/verify', '/payment/verify'], async (req: Request, 
       success: false,
       error: err?.message || 'Server error during payment signature verification.',
     });
+  } finally {
+    activePaymentVerifications.delete(cleanRzpPaymentId);
+    activePaymentVerifications.delete(cleanRzpOrderId);
   }
 });
 
@@ -4188,7 +4720,7 @@ apiRouter.post(['/api/payment/verify', '/payment/verify'], async (req: Request, 
  */
 apiRouter.post(['/api/payment/report-failure', '/payment/report-failure'], async (req: Request, res: Response) => {
   try {
-    await fetch(`${RAZORPAY_BACKEND_URL}/payments/report-failure`, {
+    await fetch(`${getServerRazorpayBackendUrl()}/payments/report-failure`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req.body),
@@ -4206,7 +4738,7 @@ apiRouter.post(['/api/payment/report-failure', '/payment/report-failure'], async
  */
 apiRouter.get(['/api/payment/transactions', '/payment/transactions'], async (_req: Request, res: Response) => {
   try {
-    const resAdmin = await fetch(`${RAZORPAY_BACKEND_URL}/admin/transactions`, {
+    const resAdmin = await fetch(`${getServerRazorpayBackendUrl()}/admin/transactions`, {
       signal: AbortSignal.timeout(15000),
     });
     if (resAdmin.ok) {

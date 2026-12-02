@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -8,6 +8,7 @@ import {
   SafeAreaView,
   Alert,
   ActivityIndicator,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -27,6 +28,7 @@ import { RazorpayMobileService } from '../../services/razorpayMobileService';
 import { RazorpayCheckoutModal } from '../../components/payment/RazorpayCheckoutModal';
 import { RecipientInfo } from './RecipientDetailsScreen';
 import { RazorpayOrderResponse } from '../../types/payment';
+import { loadRazorpayWebSdk, preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
 
 interface PaymentMethodScreenProps {
   recipient: RecipientInfo;
@@ -59,12 +61,43 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
   // Razorpay Modal state
   const [razorpayOrder, setRazorpayOrder] = useState<RazorpayOrderResponse | null>(null);
   const [showRazorpayModal, setShowRazorpayModal] = useState(false);
+  const isProcessingRef = useRef(false);
+  const verifiedPaymentIdsRef = useRef<Set<string>>(new Set());
+  const verifyingPaymentIdsRef = useRef<Set<string>>(new Set());
+
+  // Preload official Razorpay Checkout.js on Expo Web / Safari so tap-to-open is instant
+  useEffect(() => {
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
+  }, []);
+
+  // Background readiness check when checkout opens or Razorpay is selected (never blocks UI or selection)
+  useEffect(() => {
+    if (selectedMethod === 'razorpay') {
+      RazorpayMobileService.ensureBackendReady({
+        background: true,
+        maxWaitMs: 45000,
+        probeTimeoutMs: 10000,
+      }).catch(() => false);
+    }
+  }, [selectedMethod]);
 
   const discountAmount = appliedCoupon?.discount || 0;
   const finalPayableAmount = Math.max(0, subtotal - discountAmount + deliveryCharge);
 
-  // Base FreshCart order ID - stable throughout checkout session
-  const [freshcartOrderId] = useState(() => `#FC-${Math.floor(1000 + Math.random() * 9000)}`);
+  // Base FreshCart order ID - collision-free across checkout sessions
+  const [freshcartOrderId] = useState(
+    () => `#FC-${Date.now().toString().slice(-6)}${Math.floor(10 + Math.random() * 90)}`
+  );
+
+  const showPaymentAlert = (title: string, message: string) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(`${title}\n\n${message}`);
+    } else {
+      Alert.alert(title, message);
+    }
+  };
 
   // Gateway payment attempt identifier
   const currentAttemptId = paymentAttemptCount === 0
@@ -74,15 +107,18 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
   // Clean switching between payment methods
   const handleSelectMethod = (method: 'razorpay' | 'cod') => {
     setSelectedMethod(method);
+    isProcessingRef.current = false;
     setIsProcessing(false);
     setProcessingStatus('');
   };
 
   // Handle Order Placement
   const handleProceedPayment = async () => {
-    if (isProcessing) return;
+    if (isProcessing || isProcessingRef.current) return;
+    isProcessingRef.current = true;
 
     if (cart.length === 0) {
+      isProcessingRef.current = false;
       Alert.alert('Empty Cart', 'Your cart is empty. Please add items to proceed.');
       return;
     }
@@ -137,10 +173,12 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
           clearCart();
           onOrderSuccess(confirmedOrder);
         } else {
+          isProcessingRef.current = false;
           Alert.alert('Order Placement Failed', res?.error || 'Server rejected order submission. Please retry.');
           setIsProcessing(false);
         }
       } catch (err: any) {
+        isProcessingRef.current = false;
         Alert.alert('Order Error', err.message || 'Failed to place order. Please try again.');
         setIsProcessing(false);
       }
@@ -149,19 +187,26 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
 
     // Razorpay Online Payment Flow
     setIsProcessing(true);
-    setProcessingStatus('Connecting to Secure Razorpay Gateway...');
+    setProcessingStatus('Creating Secure Razorpay Order...');
     setShowRazorpayModal(false);
     setRazorpayOrder(null);
 
     try {
+      const payClickT0 = performance.now();
+
+      // Reuse recent healthy check (0ms) or active warm-up probe (<=1500ms); avoid 65s blocking waits
+      await RazorpayMobileService.prepareForFastCheckout(1500);
+
       const orderParams = {
         freshcart_order_id: currentAttemptId,
         items: cart.map((c) => ({
           id: c.product.id,
           title: c.product.title,
           price: c.selectedPrice !== undefined ? c.selectedPrice : c.product.price,
+          selectedPrice: c.selectedPrice,
           quantity: c.quantity,
           selectedPackSize: c.selectedPackSize,
+          unit: c.product.unit,
         })),
         appliedCoupon: appliedCoupon?.code || null,
         deliveryAddress: deliveryAddress.trim(),
@@ -172,17 +217,81 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
         },
       };
 
-      const orderData = await RazorpayMobileService.createPaymentOrder(orderParams);
-      console.log('[PaymentScreen] Razorpay order initialized:', orderData.razorpay_order_id);
+      console.log('[PaymentScreen] Initiating createPaymentOrder with cart items:', orderParams.items);
+
+      let sdkLoadMs = 0;
+      const sdkPromise =
+        Platform.OS === 'web'
+          ? (() => {
+              const sdkStart = performance.now();
+              return loadRazorpayWebSdk().then((loaded) => {
+                sdkLoadMs = Math.round(performance.now() - sdkStart);
+                return loaded;
+              });
+            })()
+          : Promise.resolve(true);
+
+      const [orderData] = await Promise.all([
+        RazorpayMobileService.createPaymentOrder(orderParams),
+        sdkPromise,
+      ]);
+      const perfDiag = RazorpayMobileService.getLastDiagnostics();
+      console.log('[RazorpayPerf][Mobile] Order ready to open modal:', {
+        razorpay_order_id: orderData.razorpay_order_id,
+        ...perfDiag,
+        sdkLoadMs,
+        totalPayToModalMs: Math.round(performance.now() - payClickT0),
+      });
+
+      const expectedRupees = Math.round(finalPayableAmount * 100) / 100;
+      const expectedPaise = Math.round(expectedRupees * 100);
+      const returnedRupees =
+        typeof orderData.authoritativeTotal === 'number' && orderData.authoritativeTotal > 0
+          ? Math.round(orderData.authoritativeTotal * 100) / 100
+          : Math.round(Number(orderData.amount || 0) * 100) / 100;
+      const returnedPaise =
+        typeof orderData.amount_in_paise === 'number' && orderData.amount_in_paise > 0
+          ? Math.round(orderData.amount_in_paise)
+          : Math.round(returnedRupees * 100);
+
+      if (
+        expectedPaise <= 0 ||
+        Math.round(returnedRupees * 100) !== expectedPaise ||
+        returnedPaise !== expectedPaise
+      ) {
+        const mismatchMsg = `Payment amount mismatch detected: FreshCart payable total is ₹${expectedRupees}, but payment gateway returned ₹${returnedRupees}. Checkout was stopped before opening Razorpay.`;
+        console.error('[PaymentScreen] ' + mismatchMsg, {
+          expectedRupees,
+          expectedPaise,
+          returnedRupees,
+          returnedPaise,
+          orderData,
+        });
+        isProcessingRef.current = false;
+        setRazorpayOrder(null);
+        setShowRazorpayModal(false);
+        setIsProcessing(false);
+        setProcessingStatus('');
+        setPaymentAttemptCount((prev) => prev + 1);
+        showPaymentAlert('Payment Amount Mismatch', mismatchMsg);
+        return;
+      }
+
       setRazorpayOrder(orderData);
       setShowRazorpayModal(true);
+      isProcessingRef.current = false;
       setIsProcessing(false);
       setProcessingStatus('');
     } catch (err: any) {
       console.error('[PaymentScreen] Order creation error:', err);
+      isProcessingRef.current = false;
       setIsProcessing(false);
       setProcessingStatus('');
       setPaymentAttemptCount((prev) => prev + 1);
+      showPaymentAlert(
+        'Payment Initialization Failed',
+        err?.message || 'Unable to create Razorpay payment order. Please try again.'
+      );
     }
   };
 
@@ -192,35 +301,50 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
     razorpay_order_id: string;
     razorpay_signature: string;
   }) => {
+    const paymentId = String(response?.razorpay_payment_id || '').trim();
+    const orderId = String(response?.razorpay_order_id || '').trim();
+    const signature = String(response?.razorpay_signature || '').trim();
+
+    if (!paymentId || !orderId || !signature) {
+      isProcessingRef.current = false;
+      setShowRazorpayModal(false);
+      setRazorpayOrder(null);
+      setIsProcessing(false);
+      setProcessingStatus('');
+      showPaymentAlert(
+        'Payment Verification Error',
+        'Incomplete Razorpay confirmation parameters received. Order was not marked paid.'
+      );
+      return;
+    }
+
+    // Prevent duplicate verification calls for the same payment ID
+    if (verifiedPaymentIdsRef.current.has(paymentId) || verifyingPaymentIdsRef.current.has(paymentId)) {
+      console.warn('[PaymentScreen] Ignoring duplicate verification trigger for payment:', paymentId);
+      return;
+    }
+    verifyingPaymentIdsRef.current.add(paymentId);
+
+    const activeOrderData = razorpayOrder;
     setShowRazorpayModal(false);
     setRazorpayOrder(null);
     setIsProcessing(true);
-    setProcessingStatus('Authoritatively Verifying Signature...');
+    setProcessingStatus('Authoritatively Verifying Payment...');
 
     try {
-      // 1. Authoritative backend signature verification
-      const verifyRes = await RazorpayMobileService.verifyPayment({
-        freshcart_order_id: currentAttemptId,
-        razorpay_order_id: response.razorpay_order_id,
-        razorpay_payment_id: response.razorpay_payment_id,
-        razorpay_signature: response.razorpay_signature,
-      });
+      const expectedRupees =
+        Math.round(
+          (finalPayableAmount > 0 ? finalPayableAmount : subtotal + deliveryCharge - discountAmount) * 100
+        ) / 100;
+      const expectedPaise = Math.round(expectedRupees * 100);
 
-      console.log('[PaymentScreen] Signature verified successfully:', verifyRes);
-
-      // 2. Submit confirmed order to FreshCart backend
-      setProcessingStatus('Finalizing Confirmed Order...');
-
-      const expectedRupees = finalPayableAmount > 0 ? finalPayableAmount : subtotal + deliveryCharge - discountAmount;
-      let verifiedTotal = expectedRupees;
-
-      if (verifyRes && typeof verifyRes.amount === 'number' && verifyRes.amount > 0) {
-        // If the verified amount is returned in paise (100 paise = 1 INR), convert to rupees exactly once.
-        if (expectedRupees > 0 && Math.round(verifyRes.amount) === Math.round(expectedRupees * 100)) {
-          verifiedTotal = Math.round((verifyRes.amount / 100) * 100) / 100;
-        } else {
-          verifiedTotal = verifyRes.amount;
-        }
+      if (
+        activeOrderData?.razorpay_order_id &&
+        orderId !== activeOrderData.razorpay_order_id
+      ) {
+        throw new Error(
+          `Razorpay order ID mismatch (expected ${activeOrderData.razorpay_order_id}, got ${orderId}).`
+        );
       }
 
       const orderPayload = {
@@ -246,45 +370,136 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
         })),
         subtotal,
         discount: discountAmount,
-        total: verifiedTotal,
+        total: expectedRupees,
         couponCode: appliedCoupon?.code || '',
         status: 'CONFIRMED',
         paymentMethod: 'Online Payment (Razorpay)',
         paymentStatus: 'PAID',
-        razorpayOrderId: response.razorpay_order_id,
-        razorpayPaymentId: response.razorpay_payment_id,
-        transactionId: verifyRes?.transaction_id || response.razorpay_payment_id,
+        razorpayOrderId: orderId,
+        razorpayPaymentId: paymentId,
         verifiedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
 
-      const res = await customerApi.placeOrder(orderPayload, customerToken || undefined);
+      console.log('[PaymentScreen] Submitting payment verification:', {
+        freshcart_order_id: freshcartOrderId,
+        attemptOrderId: currentAttemptId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        expectedRupees,
+        expectedPaise,
+        currency: 'INR',
+      });
+
+      // 1. Authoritative backend signature, order, currency, and paise-amount verification
+      const verifyRes = await RazorpayMobileService.verifyPayment({
+        freshcart_order_id: currentAttemptId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signature,
+        expectedAmountInPaise: expectedPaise,
+        expectedCurrency: 'INR',
+        orderData: orderPayload,
+      });
+
+      if (!verifyRes || verifyRes.verified !== true) {
+        throw new Error('Server did not confirm cryptographic payment verification.');
+      }
+
+      if (verifyRes.razorpay_order_id && verifyRes.razorpay_order_id !== orderId) {
+        throw new Error('Verified payment order ID does not match the Razorpay checkout order.');
+      }
+
+      if (verifyRes.razorpay_payment_id && verifyRes.razorpay_payment_id !== paymentId) {
+        throw new Error('Verified payment ID does not match the Razorpay payment.');
+      }
+
+      const verifiedCurrency = String(verifyRes.currency || 'INR').toUpperCase();
+      if (verifiedCurrency !== 'INR') {
+        throw new Error(`Invalid payment currency (${verifiedCurrency}); expected INR.`);
+      }
+
+      // Compute verified amount unambiguously in paise (prefer explicit amount_in_paise)
+      let verifiedPaise = 0;
+      if (typeof verifyRes.amount_in_paise === 'number' && verifyRes.amount_in_paise > 0) {
+        verifiedPaise = Math.round(verifyRes.amount_in_paise);
+      } else if (typeof verifyRes.amount === 'number' && verifyRes.amount > 0) {
+        if (Math.round(verifyRes.amount) === expectedPaise && Math.round(expectedRupees) !== expectedPaise) {
+          verifiedPaise = Math.round(verifyRes.amount);
+        } else {
+          verifiedPaise = Math.round(verifyRes.amount * 100);
+        }
+      }
+
+      console.log('[PaymentScreen] Verification amount comparison:', {
+        freshcart_order_id: freshcartOrderId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        expectedPaise,
+        verifiedPaise,
+        currency: verifiedCurrency,
+        verified: verifyRes.verified,
+      });
+
+      if (expectedPaise <= 0 || verifiedPaise <= 0 || verifiedPaise !== expectedPaise) {
+        throw new Error(
+          `Verified payment amount (₹${(verifiedPaise / 100).toFixed(2)} / ${verifiedPaise} paise) does not match expected FreshCart total (₹${expectedRupees} / ${expectedPaise} paise).`
+        );
+      }
+
+      const verifiedTotal = Math.round((verifiedPaise / 100) * 100) / 100;
+      verifiedPaymentIdsRef.current.add(paymentId);
+
+      // 2. Finalize order in MySQL only once (skip if /api/payment/verify already persisted it atomically)
+      setProcessingStatus('Finalizing Confirmed Order...');
+      let savedOrder = verifyRes.order || null;
+      if (!verifyRes.orderSaved) {
+        const res = await customerApi.placeOrder(
+          {
+            ...orderPayload,
+            total: verifiedTotal,
+            transactionId: verifyRes.transaction_id || paymentId,
+          },
+          customerToken || undefined
+        );
+        savedOrder = res?.order || null;
+      }
 
       const confirmedOrder = {
         ...orderPayload,
-        ...(res && res.order ? res.order : {}),
-        total: (res && res.order && typeof res.order.total === 'number' && res.order.total > 0)
-          ? res.order.total
-          : verifiedTotal,
+        ...(savedOrder || {}),
+        total:
+          savedOrder && typeof savedOrder.total === 'number' && savedOrder.total > 0
+            ? savedOrder.total
+            : verifiedTotal,
         paymentStatus: 'PAID',
         paymentMethod: 'Online Payment (Razorpay)',
-        razorpayPaymentId: response.razorpay_payment_id,
-        razorpayOrderId: response.razorpay_order_id,
-        transactionId: verifyRes?.transaction_id || response.razorpay_payment_id,
+        razorpayPaymentId: paymentId,
+        razorpayOrderId: orderId,
+        transactionId: verifyRes.transaction_id || paymentId,
       };
 
       clearCart();
+      isProcessingRef.current = false;
       onOrderSuccess(confirmedOrder);
     } catch (err: any) {
       console.error('[PaymentScreen] Verification error:', err);
+      isProcessingRef.current = false;
       setIsProcessing(false);
       setProcessingStatus('');
       setPaymentAttemptCount((prev) => prev + 1);
+      showPaymentAlert(
+        'Payment Verification Failed',
+        err?.message || 'Unable to verify payment with backend. Please contact support if amount was debited.'
+      );
+    } finally {
+      verifyingPaymentIdsRef.current.delete(paymentId);
     }
   };
 
   const handleRazorpayDismiss = () => {
     console.log('[PaymentScreen] Razorpay checkout dismissed by user.');
+    isProcessingRef.current = false;
     setShowRazorpayModal(false);
     setRazorpayOrder(null);
     setIsProcessing(false);
@@ -294,6 +509,7 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
 
   const handleRazorpayFailure = (error: any) => {
     console.warn('[PaymentScreen] Razorpay payment failed/declined:', error);
+    isProcessingRef.current = false;
     setShowRazorpayModal(false);
     setRazorpayOrder(null);
     setIsProcessing(false);

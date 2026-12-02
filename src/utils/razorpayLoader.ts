@@ -5,7 +5,96 @@ declare global {
 }
 
 const SCRIPT_URL = 'https://checkout.razorpay.com/v1/checkout.js';
+const RAZORPAY_ORIGINS = [
+  'https://checkout.razorpay.com',
+  'https://api.razorpay.com',
+  'https://checkout-static-next.razorpay.com',
+  'https://cdn.razorpay.com',
+];
 let sdkPromise: Promise<boolean> | null = null;
+let preconnectInjected = false;
+
+/**
+ * Adds dns-prefetch and preconnect hints for all Razorpay checkout & payment-method CDN origins.
+ */
+export function preconnectRazorpayOrigin(): void {
+  if (preconnectInjected || typeof document === 'undefined' || !document.head) return;
+  preconnectInjected = true;
+  try {
+    for (const origin of RAZORPAY_ORIGINS) {
+      if (!document.querySelector(`link[rel="dns-prefetch"][href="${origin}"]`)) {
+        const dns = document.createElement('link');
+        dns.rel = 'dns-prefetch';
+        dns.href = origin;
+        document.head.appendChild(dns);
+      }
+      if (!document.querySelector(`link[rel="preconnect"][href="${origin}"]`)) {
+        const preconnect = document.createElement('link');
+        preconnect.rel = 'preconnect';
+        preconnect.href = origin;
+        preconnect.crossOrigin = 'anonymous';
+        document.head.appendChild(preconnect);
+      }
+    }
+  } catch {
+    // Non-fatal browser DOM hint
+  }
+}
+
+/**
+ * Safely preloads Razorpay Checkout.js in the background while the customer reviews checkout.
+ */
+export function preloadRazorpaySdk(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  preconnectRazorpayOrigin();
+  loadRazorpaySdk().catch(() => {
+    // Silent background preload; pay click will retry cleanly if needed
+  });
+}
+
+/**
+ * Observes Razorpay's Checkout iframe insertion and load event to measure payment-method UI readiness.
+ */
+export function observeRazorpayCheckoutReady(
+  startedAt: number,
+  metrics: Record<string, unknown> = {}
+): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) return;
+  let finished = false;
+  let observer: MutationObserver | null = null;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const done = (stage: string) => {
+    if (finished) return;
+    finished = true;
+    observer?.disconnect();
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    console.log(`[RazorpayPerf][Web] Payment UI ${stage}:`, {
+      ...metrics,
+      checkoutIframeReadyMs: Math.round(performance.now() - startedAt),
+    });
+  };
+
+  const attachIframeListener = (): boolean => {
+    const iframe = document.querySelector(
+      'iframe[src*="api.razorpay.com"], .razorpay-container iframe'
+    ) as HTMLIFrameElement | null;
+    if (!iframe) return false;
+    iframe.addEventListener('load', () => done('iframe_loaded'), { once: true });
+    return true;
+  };
+
+  if (!attachIframeListener() && typeof MutationObserver !== 'undefined') {
+    observer = new MutationObserver(() => {
+      attachIframeListener();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  fallbackTimer = setTimeout(() => {
+    observer?.disconnect();
+  }, 15000);
+}
 
 /**
  * Loads or returns the existing Promise for the Razorpay Checkout SDK.

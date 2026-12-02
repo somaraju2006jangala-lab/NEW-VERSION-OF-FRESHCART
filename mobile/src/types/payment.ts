@@ -31,6 +31,8 @@ export interface PaymentVerificationRequest {
   razorpay_order_id: string;
   razorpay_payment_id: string;
   razorpay_signature: string;
+  expectedAmountInPaise?: number;
+  expectedCurrency?: string;
   orderData?: any;
 }
 
@@ -42,9 +44,13 @@ export interface VerifiedPaymentResult {
   razorpay_order_id: string;
   freshcart_order_id: string;
   amount: number;
+  amount_in_paise?: number;
+  verifiedTotal?: number;
   currency: string;
   method?: string;
   timestamp: string;
+  orderSaved?: boolean;
+  order?: any;
 }
 
 export interface CreateOrderParams {
@@ -53,8 +59,10 @@ export interface CreateOrderParams {
     id: string;
     title: string;
     price: number;
+    selectedPrice?: number;
     quantity: number;
     selectedPackSize?: string;
+    unit?: string;
   }>;
   appliedCoupon?: string | null;
   deliveryAddress: string;

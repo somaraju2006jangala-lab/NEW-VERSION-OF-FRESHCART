@@ -22,6 +22,7 @@ import { CheckoutPage } from './components/CheckoutPage';
 import { ProductModal } from './components/ProductModal';
 import { FloatingCart } from './components/FloatingCart';
 import { PaymentApiService } from './services/paymentApiService';
+import { preloadRazorpaySdk } from './utils/razorpayLoader';
 import { AdminPortal } from './components/AdminPortal';
 import { LoginPage } from './components/LoginPage';
 import { RegisterPage } from './components/RegisterPage';
@@ -686,11 +687,13 @@ function FreshCartStore() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Open Cart Handler with non-blocking Razorpay Backend Warm-up
+  // Open Cart Handler with non-blocking Razorpay Backend Warm-up & Checkout SDK preload
   const handleOpenCart = () => {
     // 1. Open the existing cart normally (immediate, non-blocking)
     navigateToView('cart');
-    // 2. Concurrently send lightweight warm-up ping to Razorpay backend (deduplicated within 90s)
+    // 2. Concurrently preconnect Razorpay origins & preload Checkout.js while user reviews cart
+    preloadRazorpaySdk();
+    // 3. Concurrently send lightweight warm-up ping to Razorpay backend (deduplicated within 90s)
     PaymentApiService.warmUpRazorpayBackend().catch((err) => {
       console.warn('[CartWarmUp] Background warm-up notice:', err?.message || err);
     });

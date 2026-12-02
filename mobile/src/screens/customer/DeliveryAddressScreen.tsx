@@ -21,6 +21,7 @@ import {
 } from 'lucide-react-native';
 import { Header } from '../../components/common/Header';
 import { useKeyboardAwareScroll } from '../../utils/useKeyboardAwareScroll';
+import { preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
 
 export interface DeliveryAddressInfo {
   houseNo: string;
@@ -74,6 +75,13 @@ export const DeliveryAddressScreen: React.FC<DeliveryAddressScreenProps> = ({
   const [addressType, setAddressType] = useState<'Home' | 'Work' | 'Other'>(
     initialAddress?.type || 'Home'
   );
+
+  // Preload Razorpay Checkout.js on Expo Web while customer reviews delivery address
+  React.useEffect(() => {
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
+  }, []);
 
   // Synchronize state when navigating backward or editing
   React.useEffect(() => {

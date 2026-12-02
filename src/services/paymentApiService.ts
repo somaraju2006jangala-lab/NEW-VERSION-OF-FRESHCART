@@ -16,11 +16,7 @@ export function getRazorpayBackendUrl(): string {
   if (import.meta.env.VITE_API_BASE_URL) {
     return import.meta.env.VITE_API_BASE_URL.replace(/\/$/, '');
   }
-  if (
-    typeof window !== 'undefined' &&
-    window.location &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-  ) {
+  if (import.meta.env.VITE_USE_LOCAL_PAYMENT === 'true') {
     return LOCAL_RAZORPAY_BACKEND_URL;
   }
   return PROD_RAZORPAY_BACKEND_URL;
@@ -44,12 +40,44 @@ export interface CreateOrderParams {
   };
 }
 
+export interface RazorpayPerfDiagnostics {
+  healthCheckMs: number;
+  healthCacheHit: boolean;
+  inFlightReused: boolean;
+  readinessRetries: number;
+  readinessRetryWaitMs: number;
+  createOrderMs: number;
+  serverDbLookupMs?: number;
+  serverGatewayMs?: number;
+}
+
 export class PaymentApiService {
   private static cachedHealth: { healthy: boolean; timestamp: number } | null = null;
   private static orderInFlight: Map<string, Promise<RazorpayOrderResponse>> = new Map();
   private static lastWarmUpTimestamp = 0;
   private static warmUpInFlight: Promise<boolean> | null = null;
-  private static WARM_UP_CACHE_TTL_MS = 90000; // 90 seconds deduplication cache
+  private static readinessInFlight: Promise<boolean> | null = null;
+  private static WARM_UP_CACHE_TTL_MS = 90000; // 90 seconds cooldown
+  private static READINESS_CACHE_TTL_MS = 90000; // Aligned 90s readiness reuse window
+  private static lastDiagnostics: RazorpayPerfDiagnostics = {
+    healthCheckMs: 0,
+    healthCacheHit: false,
+    inFlightReused: false,
+    readinessRetries: 0,
+    readinessRetryWaitMs: 0,
+    createOrderMs: 0,
+  };
+
+  static getLastDiagnostics(): RazorpayPerfDiagnostics {
+    return { ...this.lastDiagnostics };
+  }
+
+  private static isRecentHealthValid(now = Date.now()): boolean {
+    if (this.cachedHealth?.healthy && now - this.cachedHealth.timestamp < this.READINESS_CACHE_TTL_MS) {
+      return true;
+    }
+    return this.lastWarmUpTimestamp > 0 && now - this.lastWarmUpTimestamp < this.WARM_UP_CACHE_TTL_MS;
+  }
 
   /**
    * Helper fetch with timeout and retry for Render cold start tolerance (up to 90s).
@@ -101,6 +129,55 @@ export class PaymentApiService {
     throw lastError || new Error('Request failed after retries.');
   }
 
+  private static async parseHealthyResponse(res: Response | null): Promise<boolean> {
+    if (!res || !res.ok) return false;
+    const data: any = await res.json().catch(() => null);
+    if (!data) return false;
+    const directStatus = String(data?.status || '').toLowerCase();
+    const proxiedStatus = String(data?.backend?.status || '').toLowerCase();
+    return (
+      data?.ready === true ||
+      directStatus === 'healthy' ||
+      directStatus === 'ok' ||
+      proxiedStatus === 'healthy' ||
+      proxiedStatus === 'ok'
+    );
+  }
+
+  private static async probeSingleHealth(timeoutMs = 12000): Promise<{ healthy: boolean; reason: string }> {
+    const rzpUrl = getRazorpayBackendUrl();
+    try {
+      const res = await this.fetchWithTimeout(`${rzpUrl}/health`, { method: 'GET' }, timeoutMs, 0, 0);
+      if (await this.parseHealthyResponse(res)) {
+        return { healthy: true, reason: 'ok' };
+      }
+      if (rzpUrl !== PROD_RAZORPAY_BACKEND_URL) {
+        const prodRes = await this.fetchWithTimeout(`${PROD_RAZORPAY_BACKEND_URL}/health`, { method: 'GET' }, timeoutMs, 0, 0).catch(() => null);
+        if (await this.parseHealthyResponse(prodRes)) {
+          return { healthy: true, reason: 'ok' };
+        }
+      }
+    } catch {
+      // Fallback to FreshCart server /api/payment/health proxy
+    }
+
+    try {
+      const localRes = await this.fetchWithTimeout(
+        `/api/payment/health?timeoutMs=${Math.min(Math.max(timeoutMs, 2000), 30000)}`,
+        { method: 'GET' },
+        timeoutMs + 2000,
+        0,
+        0
+      );
+      if (await this.parseHealthyResponse(localRes)) {
+        return { healthy: true, reason: 'ok' };
+      }
+      return { healthy: false, reason: `HTTP ${localRes.status} (starting)` };
+    } catch (err: any) {
+      return { healthy: false, reason: err?.message || 'Service starting' };
+    }
+  }
+
   /**
    * Lightweight health-check / warm-up probe triggered when customer clicks the Cart icon.
    * Completely asynchronous, non-blocking, and deduplicated (skips redundant requests within 90s).
@@ -108,7 +185,7 @@ export class PaymentApiService {
    */
   static async warmUpRazorpayBackend(): Promise<boolean> {
     const now = Date.now();
-    // 1. Deduplication: skip redundant requests if user opens/closes cart multiple times within 90s
+    // 1. Cooldown deduplication: skip redundant requests if recently warmed up within 90s
     if (now - this.lastWarmUpTimestamp < this.WARM_UP_CACHE_TTL_MS) {
       console.log('[RazorpayWarmUp] Backend was recently warmed up. Skipping redundant ping.');
       return true;
@@ -125,29 +202,42 @@ export class PaymentApiService {
         console.log('[RazorpayWarmUp] Cart icon clicked: Sending lightweight warm-up ping to Razorpay backend...');
         const primaryUrl = getRazorpayBackendUrl();
 
-        // Send lightweight GET request to /health
+        // Send lightweight GET request to /health (wakes sleeping Render container without creating orders)
         let res: Response | null = null;
         try {
-          res = await this.fetchWithTimeout(`${primaryUrl}/health`, { method: 'GET' }, 90000, 1, 2000);
+          res = await this.fetchWithTimeout(`${primaryUrl}/health`, { method: 'GET' }, 25000, 2, 2500);
         } catch (fetchErr: any) {
-          // If local port 5001 is not running, fall back to Render production backend
           if (primaryUrl !== PROD_RAZORPAY_BACKEND_URL) {
-            console.log('[RazorpayWarmUp] Local backend unavailable. Falling back to Render production backend...');
-            res = await this.fetchWithTimeout(`${PROD_RAZORPAY_BACKEND_URL}/health`, { method: 'GET' }, 90000, 1, 2000);
-          } else {
-            throw fetchErr;
+            console.log('[RazorpayWarmUp] Configured backend unavailable. Trying Render production backend...');
+            res = await this.fetchWithTimeout(`${PROD_RAZORPAY_BACKEND_URL}/health`, { method: 'GET' }, 25000, 2, 2500).catch(() => null);
+          }
+          if (!res) {
+            console.warn('[RazorpayWarmUp] Direct /health ping fell back to server proxy:', fetchErr?.message);
           }
         }
 
-        if (res && res.ok) {
+        let isHealthy = await this.parseHealthyResponse(res);
+        if (!isHealthy) {
+          const proxyRes = await this.fetchWithTimeout(
+            '/api/payment/health?timeoutMs=15000',
+            { method: 'GET' },
+            18000,
+            1,
+            2000
+          ).catch(() => null);
+          isHealthy = await this.parseHealthyResponse(proxyRes);
+        }
+
+        if (isHealthy) {
           console.log('[RazorpayWarmUp] Razorpay backend is warm and ready.');
-          this.lastWarmUpTimestamp = Date.now();
-          this.cachedHealth = { healthy: true, timestamp: Date.now() };
+          const ts = Date.now();
+          this.lastWarmUpTimestamp = ts;
+          this.cachedHealth = { healthy: true, timestamp: ts };
           return true;
         }
         return false;
       } catch (err: any) {
-        console.warn('[RazorpayWarmUp] Background warm-up notice (non-blocking):', err.message);
+        console.warn('[RazorpayWarmUp] Background warm-up notice (non-blocking):', err?.message || err);
         return false;
       } finally {
         this.warmUpInFlight = null;
@@ -158,31 +248,132 @@ export class PaymentApiService {
   }
 
   /**
+   * Ensures the Razorpay backend is awake and healthy when checking out or selecting Razorpay.
+   * Reuses recent healthy checks (90s) and any active warm-up probe; retries cleanly in background.
+   */
+  static async ensureRazorpayBackendReady(options?: {
+    maxWaitMs?: number;
+    probeTimeoutMs?: number;
+    background?: boolean;
+    onRetry?: (attempt: number, reason: string) => void;
+  }): Promise<boolean> {
+    const tStart = performance.now();
+    if (this.isRecentHealthValid()) {
+      this.lastDiagnostics.healthCheckMs = 0;
+      this.lastDiagnostics.healthCacheHit = true;
+      this.lastDiagnostics.readinessRetries = 0;
+      return true;
+    }
+
+    if (this.readinessInFlight) {
+      this.lastDiagnostics.inFlightReused = true;
+      return this.readinessInFlight;
+    }
+
+    const maxWaitMs = options?.maxWaitMs ?? (options?.background ? 45000 : 12000);
+    const probeTimeoutMs = options?.probeTimeoutMs ?? 10000;
+
+    this.readinessInFlight = (async () => {
+      let retriesUsed = 0;
+      let retryWaitStartedAt = 0;
+      try {
+        if (this.warmUpInFlight) {
+          this.lastDiagnostics.inFlightReused = true;
+          const warmed = await this.warmUpInFlight.catch(() => false);
+          if (warmed) {
+            this.lastDiagnostics.healthCheckMs = Math.round(performance.now() - tStart);
+            this.lastDiagnostics.healthCacheHit = false;
+            return true;
+          }
+        }
+
+        const deadline = Date.now() + maxWaitMs;
+        let attempt = 0;
+
+        while (true) {
+          attempt += 1;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return false;
+
+          const probeResult = await this.probeSingleHealth(Math.min(probeTimeoutMs, Math.max(remaining, 3000)));
+          if (probeResult.healthy) {
+            const ts = Date.now();
+            this.lastWarmUpTimestamp = ts;
+            this.cachedHealth = { healthy: true, timestamp: ts };
+            this.lastDiagnostics.healthCheckMs = Math.round(performance.now() - tStart);
+            this.lastDiagnostics.healthCacheHit = false;
+            this.lastDiagnostics.readinessRetries = retriesUsed;
+            this.lastDiagnostics.readinessRetryWaitMs = retryWaitStartedAt
+              ? Math.round(performance.now() - retryWaitStartedAt)
+              : 0;
+            return true;
+          }
+
+          if (Date.now() + 2000 >= deadline) {
+            this.lastDiagnostics.readinessRetries = retriesUsed;
+            return false;
+          }
+
+          retriesUsed += 1;
+          if (!retryWaitStartedAt) retryWaitStartedAt = performance.now();
+          options?.onRetry?.(attempt, probeResult.reason);
+          console.warn(`[RazorpayReady] Backend starting (${probeResult.reason}). Retrying health check (attempt ${attempt})...`);
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      } finally {
+        this.readinessInFlight = null;
+      }
+    })();
+
+    return this.readinessInFlight;
+  }
+
+  /**
+   * Non-blocking pre-pay preparation: reuses recent health check (0ms) or briefly joins an
+   * already-running warm-up/readiness probe (<=1500ms cap) so Pay clicks never stall on repeated 65s loops.
+   */
+  static async prepareForFastCheckout(maxInFlightWaitMs = 1500): Promise<void> {
+    const t0 = performance.now();
+    this.lastDiagnostics.inFlightReused = false;
+    this.lastDiagnostics.readinessRetries = 0;
+    this.lastDiagnostics.readinessRetryWaitMs = 0;
+
+    if (this.isRecentHealthValid()) {
+      this.lastDiagnostics.healthCheckMs = 0;
+      this.lastDiagnostics.healthCacheHit = true;
+      return;
+    }
+
+    this.lastDiagnostics.healthCacheHit = false;
+    const activeProbe = this.warmUpInFlight || this.readinessInFlight;
+    if (activeProbe) {
+      this.lastDiagnostics.inFlightReused = true;
+      await Promise.race([
+        activeProbe.catch(() => false),
+        new Promise<void>((resolve) => setTimeout(resolve, maxInFlightWaitMs)),
+      ]);
+      this.lastDiagnostics.healthCheckMs = Math.round(performance.now() - t0);
+      return;
+    }
+
+    // No active probe and cache stale/absent: avoid sequential blocking health RTT before createOrder
+    this.lastDiagnostics.healthCheckMs = 0;
+  }
+
+  /**
    * Pre-warm / ping payment backend health
    */
   static async checkHealth(): Promise<boolean> {
-    const now = Date.now();
-    if (this.cachedHealth && now - this.cachedHealth.timestamp < 60000) {
-      return this.cachedHealth.healthy;
+    if (this.isRecentHealthValid()) {
+      return true;
     }
 
-    try {
-      // First check local FreshCart server
-      const localRes = await fetch('/api/payment/health', { signal: AbortSignal.timeout(3000) }).catch(() => null);
-      if (localRes && localRes.ok) {
-        this.cachedHealth = { healthy: true, timestamp: now };
-        return true;
-      }
-
-      // Then check direct Razorpay backend
-      const rzpUrl = getRazorpayBackendUrl();
-      const res = await this.fetchWithTimeout(`${rzpUrl}/health`, {}, 15000, 0);
-      const healthy = res.ok;
-      this.cachedHealth = { healthy, timestamp: now };
-      return healthy;
-    } catch {
-      return false;
+    const probe = await this.probeSingleHealth(12000);
+    if (probe.healthy) {
+      this.cachedHealth = { healthy: true, timestamp: Date.now() };
+      return true;
     }
+    return false;
   }
 
   /**
@@ -197,6 +388,7 @@ export class PaymentApiService {
     }
 
     const promise = (async () => {
+      const createStartedAt = performance.now();
       try {
         console.log(`[RazorpayGateway] Requesting server-verified order creation for ${params.freshcart_order_id}...`);
 
@@ -218,11 +410,27 @@ export class PaymentApiService {
           if (freshcartRes.ok) {
             const result = await freshcartRes.json();
             if (result.success && result.data?.razorpay_order_id) {
-              console.log(`[RazorpayGateway] Order created via FreshCart server: ${result.data.razorpay_order_id}`);
+              this.lastDiagnostics.createOrderMs = Math.round(performance.now() - createStartedAt);
+              this.lastDiagnostics.serverDbLookupMs = result.timings?.dbLookupMs;
+              this.lastDiagnostics.serverGatewayMs = result.timings?.razorpayGatewayMs;
+              const ts = Date.now();
+              this.lastWarmUpTimestamp = ts;
+              this.cachedHealth = { healthy: true, timestamp: ts };
+              console.log(`[RazorpayGateway] Order created via FreshCart server: ${result.data.razorpay_order_id} (${this.lastDiagnostics.createOrderMs}ms)`);
               return result.data;
+            }
+          } else if (freshcartRes.status === 400 || freshcartRes.status === 409) {
+            const errJson = await freshcartRes.json().catch(() => null);
+            if (errJson?.error) {
+              const rejectErr: any = new Error(errJson.error);
+              rejectErr.isAuthoritativeRejection = true;
+              throw rejectErr;
             }
           }
         } catch (localErr: any) {
+          if (localErr?.isAuthoritativeRejection) {
+            throw localErr;
+          }
           console.warn('[RazorpayGateway] Local endpoint notice, falling back to direct Razorpay backend:', localErr.message);
         }
 
@@ -256,6 +464,10 @@ export class PaymentApiService {
           throw new Error(data?.error || `Failed to create payment order (HTTP ${res.status}).`);
         }
 
+        this.lastDiagnostics.createOrderMs = Math.round(performance.now() - createStartedAt);
+        const ts = Date.now();
+        this.lastWarmUpTimestamp = ts;
+        this.cachedHealth = { healthy: true, timestamp: ts };
         return data.data;
       } finally {
         this.orderInFlight.delete(orderKey);

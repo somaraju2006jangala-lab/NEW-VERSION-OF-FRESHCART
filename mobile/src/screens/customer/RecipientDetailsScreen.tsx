@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { User, Phone, Mail, ArrowRight, ShieldCheck, CheckCircle2 } from 'lucide-react-native';
 import { Header } from '../../components/common/Header';
 import { useKeyboardAwareScroll } from '../../utils/useKeyboardAwareScroll';
+import { preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
 
 export interface RecipientInfo {
   fullName: string;
@@ -52,6 +53,13 @@ export const RecipientDetailsScreen: React.FC<RecipientDetailsScreenProps> = ({
   const [fullName, setFullName] = useState(initialRecipient.fullName || '');
   const [phone, setPhone] = useState(initialRecipient.phone || '');
   const [email, setEmail] = useState(initialRecipient.email || '');
+
+  // Preload Razorpay Checkout.js on Expo Web while customer reviews recipient details
+  React.useEffect(() => {
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
+  }, []);
 
   // Synchronize state when navigating backward or editing
   React.useEffect(() => {

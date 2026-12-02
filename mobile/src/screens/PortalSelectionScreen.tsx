@@ -21,7 +21,7 @@ import {
   Layers,
 } from 'lucide-react-native';
 import { PortalType, useAuth } from '../context/AuthContext';
-import { getApiBaseUrl, invalidateCachedBaseUrl } from '../config/api';
+import { getApiBaseUrl } from '../config/api';
 import { customerApi } from '../services/apiClient';
 import { ServerConfigModal } from '../components/common/ServerConfigModal';
 
@@ -38,7 +38,6 @@ export const PortalSelectionScreen: React.FC<PortalSelectionScreenProps> = ({ on
 
   const checkServer = useCallback(async () => {
     try {
-      invalidateCachedBaseUrl();
       const url = await getApiBaseUrl();
       if (isMountedRef.current) setServerUrl(url);
 

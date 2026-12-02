@@ -9,6 +9,7 @@ import {
   Image,
   TextInput,
   Alert,
+  Platform,
 } from 'react-native';
 import {
   Trash2,
@@ -27,6 +28,7 @@ import { useAuth } from '../../context/AuthContext';
 import { customerApi, settingsApi } from '../../services/apiClient';
 import { Header } from '../../components/common/Header';
 import { DeliveryChargeRule } from '../../types';
+import { preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
 
 interface CartScreenProps {
   onBack: () => void;
@@ -53,6 +55,13 @@ export const CartScreen: React.FC<CartScreenProps> = ({
   // Delivery rules state
   const [deliveryRules, setDeliveryRules] = useState<DeliveryChargeRule[]>([]);
   const [deliveryCharge, setDeliveryCharge] = useState(40);
+
+  // Preload Razorpay Checkout.js on Expo Web while customer reviews cart
+  useEffect(() => {
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
+  }, []);
 
   // Load delivery rules from backend
   useEffect(() => {

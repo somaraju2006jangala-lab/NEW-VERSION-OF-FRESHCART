@@ -8,6 +8,7 @@ import {
   SafeAreaView,
   Image,
   Keyboard,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -23,6 +24,7 @@ import {
 import { useCart } from '../../context/CartContext';
 import { Header } from '../../components/common/Header';
 import { RecipientInfo } from './RecipientDetailsScreen';
+import { preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
 
 interface ConfirmOrderScreenProps {
   recipient: RecipientInfo;
@@ -50,6 +52,9 @@ export const ConfirmOrderScreen: React.FC<ConfirmOrderScreenProps> = ({
 
   useEffect(() => {
     Keyboard.dismiss();
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
   }, []);
 
   const discountAmount = appliedCoupon?.discount || 0;

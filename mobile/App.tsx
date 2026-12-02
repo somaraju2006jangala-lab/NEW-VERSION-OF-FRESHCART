@@ -1,25 +1,53 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ActivityIndicator } from 'react-native';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
+import { View, StyleSheet, ActivityIndicator, Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { CartProvider, useCart } from './src/context/CartContext';
 import { PortalSelectionScreen } from './src/screens/PortalSelectionScreen';
-import { AdminLoginScreen } from './src/screens/admin/AdminLoginScreen';
-import { AdminDashboardScreen } from './src/screens/admin/AdminDashboardScreen';
-import { EmployeeLoginScreen } from './src/screens/employee/EmployeeLoginScreen';
-import { EmployeeDashboardScreen } from './src/screens/employee/EmployeeDashboardScreen';
 import { StorefrontScreen } from './src/screens/customer/StorefrontScreen';
-import { CartScreen } from './src/screens/customer/CartScreen';
-import { RecipientDetailsScreen, RecipientInfo } from './src/screens/customer/RecipientDetailsScreen';
-import { DeliveryAddressScreen, DeliveryAddressInfo } from './src/screens/customer/DeliveryAddressScreen';
-import { ConfirmOrderScreen } from './src/screens/customer/ConfirmOrderScreen';
-import { PaymentMethodScreen } from './src/screens/customer/PaymentMethodScreen';
-import { OrderConfirmationScreen } from './src/screens/customer/OrderConfirmationScreen';
-import { CustomerOrdersScreen } from './src/screens/customer/CustomerOrdersScreen';
+import type { RecipientInfo } from './src/screens/customer/RecipientDetailsScreen';
+import type { DeliveryAddressInfo } from './src/screens/customer/DeliveryAddressScreen';
 import { settingsApi } from './src/services/apiClient';
 import { RazorpayMobileService } from './src/services/razorpayMobileService';
+import { preloadRazorpayWebSdk } from './src/utils/razorpayWebSdk';
+import { RazorpayNativeWarmup } from './src/components/payment/RazorpayCheckoutModal';
+
+// Lazy-load non-initial portals and checkout steps so Expo Go evaluates only active screens at startup
+const AdminLoginScreen = React.lazy(() =>
+  import('./src/screens/admin/AdminLoginScreen').then((m) => ({ default: m.AdminLoginScreen }))
+);
+const AdminDashboardScreen = React.lazy(() =>
+  import('./src/screens/admin/AdminDashboardScreen').then((m) => ({ default: m.AdminDashboardScreen }))
+);
+const EmployeeLoginScreen = React.lazy(() =>
+  import('./src/screens/employee/EmployeeLoginScreen').then((m) => ({ default: m.EmployeeLoginScreen }))
+);
+const EmployeeDashboardScreen = React.lazy(() =>
+  import('./src/screens/employee/EmployeeDashboardScreen').then((m) => ({ default: m.EmployeeDashboardScreen }))
+);
+const CartScreen = React.lazy(() =>
+  import('./src/screens/customer/CartScreen').then((m) => ({ default: m.CartScreen }))
+);
+const RecipientDetailsScreen = React.lazy(() =>
+  import('./src/screens/customer/RecipientDetailsScreen').then((m) => ({ default: m.RecipientDetailsScreen }))
+);
+const DeliveryAddressScreen = React.lazy(() =>
+  import('./src/screens/customer/DeliveryAddressScreen').then((m) => ({ default: m.DeliveryAddressScreen }))
+);
+const ConfirmOrderScreen = React.lazy(() =>
+  import('./src/screens/customer/ConfirmOrderScreen').then((m) => ({ default: m.ConfirmOrderScreen }))
+);
+const PaymentMethodScreen = React.lazy(() =>
+  import('./src/screens/customer/PaymentMethodScreen').then((m) => ({ default: m.PaymentMethodScreen }))
+);
+const OrderConfirmationScreen = React.lazy(() =>
+  import('./src/screens/customer/OrderConfirmationScreen').then((m) => ({ default: m.OrderConfirmationScreen }))
+);
+const CustomerOrdersScreen = React.lazy(() =>
+  import('./src/screens/customer/CustomerOrdersScreen').then((m) => ({ default: m.CustomerOrdersScreen }))
+);
 
 type CustomerView =
   | 'storefront'
@@ -42,9 +70,12 @@ function MainNavigator() {
     undefined
   );
 
-  // Non-blocking cart opener with automatic Razorpay backend warm-up
+  // Non-blocking cart opener with automatic Razorpay backend warm-up & Expo Web SDK preload
   const handleOpenCart = () => {
     setCustomerView('cart');
+    if (Platform.OS === 'web') {
+      preloadRazorpayWebSdk();
+    }
     // Lightweight warm-up ping so sleeping Render backend wakes up while customer is reviewing cart
     RazorpayMobileService.warmUpBackend().catch((err) => {
       console.warn('[RazorpayWarmUp] Warm-up probe non-blocking notice:', err);
@@ -62,27 +93,39 @@ function MainNavigator() {
   const [checkoutFormattedAddress, setCheckoutFormattedAddress] = useState<string>(
     currentCustomer?.address || ''
   );
-  const [deliveryCharge, setDeliveryCharge] = useState(40);
+  const [deliveryRules, setDeliveryRules] = useState<Array<{ minOrderAmount: number; deliveryCharge: number }>>([]);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
-  // Fetch delivery settings and calculate delivery charge
+  // Fetch delivery settings once for customer portal instead of re-fetching on every subtotal change
   useEffect(() => {
+    if (activePortal !== 'customer' || settingsLoaded) return;
+    let active = true;
     settingsApi
       .getSettings()
       .then((res) => {
-        if (res?.success && res.settings?.deliveryChargeRules) {
-          const rules = res.settings.deliveryChargeRules;
-          const sorted = [...rules].sort((a, b) => a.minOrderAmount - b.minOrderAmount);
-          let charge = 40;
-          for (const rule of sorted) {
-            if (subtotal >= rule.minOrderAmount) {
-              charge = rule.deliveryCharge;
-            }
-          }
-          setDeliveryCharge(charge);
+        if (!active) return;
+        setSettingsLoaded(true);
+        if (res?.success && Array.isArray(res.settings?.deliveryChargeRules)) {
+          setDeliveryRules(res.settings.deliveryChargeRules);
         }
       })
       .catch(() => {});
-  }, [subtotal]);
+    return () => {
+      active = false;
+    };
+  }, [activePortal, settingsLoaded]);
+
+  const deliveryCharge = useMemo(() => {
+    if (!deliveryRules || deliveryRules.length === 0) return 40;
+    const sorted = [...deliveryRules].sort((a, b) => a.minOrderAmount - b.minOrderAmount);
+    let charge = 40;
+    for (const rule of sorted) {
+      if (subtotal >= rule.minOrderAmount) {
+        charge = rule.deliveryCharge;
+      }
+    }
+    return charge;
+  }, [subtotal, deliveryRules]);
 
   // Keep recipient in sync if customer logs in
   React.useEffect(() => {
@@ -120,146 +163,170 @@ function MainNavigator() {
     );
   }
 
+  const screenFallback = (
+    <View style={styles.loadingContainer}>
+      <ActivityIndicator size="large" color="#006b2c" />
+    </View>
+  );
+
   // 2. Admin Portal Flow
   if (activePortal === 'admin') {
-    if (currentAdmin) {
-      return <AdminDashboardScreen />;
-    }
-    return <AdminLoginScreen onBackToSelection={() => setActivePortal('selection')} />;
+    return (
+      <Suspense fallback={screenFallback}>
+        {currentAdmin ? (
+          <AdminDashboardScreen />
+        ) : (
+          <AdminLoginScreen onBackToSelection={() => setActivePortal('selection')} />
+        )}
+      </Suspense>
+    );
   }
 
   // 3. Employee Portal Flow
   if (activePortal === 'employee') {
-    if (currentEmployee) {
-      return <EmployeeDashboardScreen />;
-    }
-    return <EmployeeLoginScreen onBackToSelection={() => setActivePortal('selection')} />;
+    return (
+      <Suspense fallback={screenFallback}>
+        {currentEmployee ? (
+          <EmployeeDashboardScreen />
+        ) : (
+          <EmployeeLoginScreen onBackToSelection={() => setActivePortal('selection')} />
+        )}
+      </Suspense>
+    );
   }
 
   // 4. Customer Portal Flow
   if (activePortal === 'customer') {
-    switch (customerView) {
-      // Cart Page: Proceed to Checkout -> Recipient Details
-      case 'cart':
-        return (
-          <CartScreen
-            onBack={() => setCustomerView('storefront')}
-            onProceedToCheckout={(coupon) => {
-              setAppliedCoupon(coupon);
-              setCustomerView('recipient-details');
-            }}
-          />
-        );
+    const shouldPrewarmNative =
+      Platform.OS !== 'web' &&
+      (customerView === 'confirm-order' || customerView === 'payment-method');
 
-      // Page 1: Recipient Details -> Next -> Delivery Address
-      case 'recipient-details':
-        return (
-          <RecipientDetailsScreen
-            initialRecipient={checkoutRecipient}
-            onContinue={(recipient) => {
-              setCheckoutRecipient(recipient);
-              setCustomerView('delivery-address');
-            }}
-            onBack={() => setCustomerView('cart')}
-          />
-        );
+    const renderCustomerView = () => {
+      switch (customerView) {
+        case 'cart':
+          return (
+            <CartScreen
+              onBack={() => setCustomerView('storefront')}
+              onProceedToCheckout={(coupon) => {
+                setAppliedCoupon(coupon);
+                setCustomerView('recipient-details');
+              }}
+            />
+          );
 
-      // Page 2: Delivery Address -> Next -> Confirm Order
-      case 'delivery-address':
-        return (
-          <DeliveryAddressScreen
-            initialAddress={
-              checkoutAddressDetails || {
-                houseNo: '',
-                street: checkoutFormattedAddress || currentCustomer?.address || '',
-                city: 'Bengaluru',
-                state: 'Karnataka',
-                pinCode: '',
+        case 'recipient-details':
+          return (
+            <RecipientDetailsScreen
+              initialRecipient={checkoutRecipient}
+              onContinue={(recipient) => {
+                setCheckoutRecipient(recipient);
+                setCustomerView('delivery-address');
+              }}
+              onBack={() => setCustomerView('cart')}
+            />
+          );
+
+        case 'delivery-address':
+          return (
+            <DeliveryAddressScreen
+              initialAddress={
+                checkoutAddressDetails || {
+                  houseNo: '',
+                  street: checkoutFormattedAddress || currentCustomer?.address || '',
+                  city: 'Bengaluru',
+                  state: 'Karnataka',
+                  pinCode: '',
+                }
               }
-            }
-            savedAddresses={
-              currentCustomer?.address
-                ? [
-                    {
-                      houseNo: 'Primary',
-                      street: currentCustomer.address,
-                      city: 'Bengaluru',
-                      state: 'Karnataka',
-                      pinCode: '560038',
-                      type: 'Home',
-                    },
-                  ]
-                : []
-            }
-            onContinue={(formatted, details) => {
-              setCheckoutFormattedAddress(formatted);
-              setCheckoutAddressDetails(details);
-              setCustomerView('confirm-order');
-            }}
-            onBack={() => setCustomerView('recipient-details')}
-          />
-        );
+              savedAddresses={
+                currentCustomer?.address
+                  ? [
+                      {
+                        houseNo: 'Primary',
+                        street: currentCustomer.address,
+                        city: 'Bengaluru',
+                        state: 'Karnataka',
+                        pinCode: '560038',
+                        type: 'Home',
+                      },
+                    ]
+                  : []
+              }
+              onContinue={(formatted, details) => {
+                setCheckoutFormattedAddress(formatted);
+                setCheckoutAddressDetails(details);
+                setCustomerView('confirm-order');
+              }}
+              onBack={() => setCustomerView('recipient-details')}
+            />
+          );
 
-      // Page 3: Confirm Order (Summary Review) -> Next -> Payment Method
-      case 'confirm-order':
-        return (
-          <ConfirmOrderScreen
-            recipient={checkoutRecipient}
-            deliveryAddress={checkoutFormattedAddress}
-            appliedCoupon={appliedCoupon}
-            deliveryCharge={deliveryCharge}
-            onEditRecipient={() => setCustomerView('recipient-details')}
-            onEditAddress={() => setCustomerView('delivery-address')}
-            onProceedToPayment={() => setCustomerView('payment-method')}
-            onBack={() => setCustomerView('delivery-address')}
-          />
-        );
+        case 'confirm-order':
+          return (
+            <ConfirmOrderScreen
+              recipient={checkoutRecipient}
+              deliveryAddress={checkoutFormattedAddress}
+              appliedCoupon={appliedCoupon}
+              deliveryCharge={deliveryCharge}
+              onEditRecipient={() => setCustomerView('recipient-details')}
+              onEditAddress={() => setCustomerView('delivery-address')}
+              onProceedToPayment={() => setCustomerView('payment-method')}
+              onBack={() => setCustomerView('delivery-address')}
+            />
+          );
 
-      // Page 4: Payment Method (Razorpay Online vs COD) -> Final Order Confirmation
-      case 'payment-method':
-        return (
-          <PaymentMethodScreen
-            recipient={checkoutRecipient}
-            deliveryAddress={checkoutFormattedAddress}
-            appliedCoupon={appliedCoupon}
-            deliveryCharge={deliveryCharge}
-            onOrderSuccess={(order) => {
-              setConfirmedOrder(order);
-              setAppliedCoupon(undefined);
-              setCustomerView('confirmation');
-            }}
-            onBack={() => setCustomerView('confirm-order')}
-          />
-        );
+        case 'payment-method':
+          return (
+            <PaymentMethodScreen
+              recipient={checkoutRecipient}
+              deliveryAddress={checkoutFormattedAddress}
+              appliedCoupon={appliedCoupon}
+              deliveryCharge={deliveryCharge}
+              onOrderSuccess={(order) => {
+                setConfirmedOrder(order);
+                setAppliedCoupon(undefined);
+                setCustomerView('confirmation');
+              }}
+              onBack={() => setCustomerView('confirm-order')}
+            />
+          );
 
-      // Final Order Confirmation
-      case 'confirmation':
-        return (
-          <OrderConfirmationScreen
-            order={confirmedOrder}
-            onTrackOrder={() => setCustomerView('orders')}
-            onContinueShopping={() => setCustomerView('storefront')}
-          />
-        );
+        case 'confirmation':
+          return (
+            <OrderConfirmationScreen
+              order={confirmedOrder}
+              onTrackOrder={() => setCustomerView('orders')}
+              onContinueShopping={() => setCustomerView('storefront')}
+            />
+          );
 
-      case 'orders':
-        return (
-          <CustomerOrdersScreen
-            targetOrderId={confirmedOrder?.id || confirmedOrder?.orderId}
-            onBack={() => setCustomerView('storefront')}
-          />
-        );
+        case 'orders':
+          return (
+            <CustomerOrdersScreen
+              targetOrderId={confirmedOrder?.id || confirmedOrder?.orderId}
+              onBack={() => setCustomerView('storefront')}
+            />
+          );
 
-      case 'storefront':
-      default:
-        return (
-          <StorefrontScreen
-            onOpenCart={handleOpenCart}
-            onOpenOrders={() => setCustomerView('orders')}
-            onBackToSelection={() => setActivePortal('selection')}
-          />
-        );
-    }
+        case 'storefront':
+        default:
+          return (
+            <StorefrontScreen
+              onOpenCart={handleOpenCart}
+              onOpenOrders={() => setCustomerView('orders')}
+              onBackToSelection={() => setActivePortal('selection')}
+            />
+          );
+      }
+    };
+
+    return (
+      <View style={styles.flexContainer}>
+        <Suspense fallback={screenFallback}>{renderCustomerView()}</Suspense>
+        {/* Single persistent native WebView pre-warmer across checkout summary and payment step */}
+        <RazorpayNativeWarmup active={shouldPrewarmNative} />
+      </View>
+    );
   }
 
   return (
@@ -283,6 +350,9 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  flexContainer: {
+    flex: 1,
+  },
   loadingContainer: {
     flex: 1,
     backgroundColor: '#f8fafc',
