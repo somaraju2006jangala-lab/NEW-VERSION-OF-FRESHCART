@@ -1,3 +1,7 @@
+export type RazorpayPreferredMethod = 'upi' | 'card' | 'netbanking' | 'wallet';
+
+export type RazorpayUpiPreference = 'all' | 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'qr';
+
 export type PaymentStatus =
   | 'CREATED'
   | 'PENDING'

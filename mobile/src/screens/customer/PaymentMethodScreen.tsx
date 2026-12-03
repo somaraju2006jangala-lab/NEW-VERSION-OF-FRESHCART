@@ -19,6 +19,9 @@ import {
   Lock,
   ArrowRight,
   Sparkles,
+  Smartphone,
+  Landmark,
+  Wallet,
 } from 'lucide-react-native';
 import { Header } from '../../components/common/Header';
 import { useCart } from '../../context/CartContext';
@@ -27,8 +30,57 @@ import { customerApi } from '../../services/apiClient';
 import { RazorpayMobileService } from '../../services/razorpayMobileService';
 import { RazorpayCheckoutModal } from '../../components/payment/RazorpayCheckoutModal';
 import { RecipientInfo } from './RecipientDetailsScreen';
-import { RazorpayOrderResponse } from '../../types/payment';
+import {
+  RazorpayOrderResponse,
+  RazorpayPreferredMethod,
+  RazorpayUpiPreference,
+} from '../../types/payment';
 import { loadRazorpayWebSdk, preloadRazorpayWebSdk } from '../../utils/razorpayWebSdk';
+
+const RAZORPAY_PAYMENT_METHODS: Array<{
+  id: RazorpayPreferredMethod;
+  title: string;
+  subtitle: string;
+  badge?: string;
+}> = [
+  {
+    id: 'upi',
+    title: 'UPI',
+    subtitle: 'Google Pay, PhonePe, Paytm, BHIM & QR',
+    badge: 'Instant 0% Fee',
+  },
+  {
+    id: 'card',
+    title: 'Credit and Debit Cards',
+    subtitle: 'Visa, Mastercard, RuPay & Maestro',
+  },
+  {
+    id: 'netbanking',
+    title: 'Net Banking',
+    subtitle: 'SBI, HDFC, ICICI, Axis & 50+ Banks',
+  },
+  {
+    id: 'wallet',
+    title: 'Wallets',
+    subtitle: 'Mobikwik, PayZapp & Supported Wallets',
+  },
+];
+
+const UPI_APP_OPTIONS: Array<{ id: RazorpayUpiPreference; label: string }> = [
+  { id: 'all', label: 'All UPI Apps' },
+  { id: 'gpay', label: 'Google Pay' },
+  { id: 'phonepe', label: 'PhonePe' },
+  { id: 'paytm', label: 'Paytm' },
+  { id: 'bhim', label: 'BHIM' },
+  { id: 'qr', label: 'UPI QR' },
+];
+
+const METHOD_SHORT_LABELS: Record<RazorpayPreferredMethod, string> = {
+  upi: 'UPI',
+  card: 'Cards',
+  netbanking: 'Net Banking',
+  wallet: 'Wallets',
+};
 
 interface PaymentMethodScreenProps {
   recipient: RecipientInfo;
@@ -52,6 +104,8 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
   const { currentCustomer, customerToken } = useAuth();
 
   const [selectedMethod, setSelectedMethod] = useState<'razorpay' | 'cod'>('razorpay');
+  const [selectedRzpMethod, setSelectedRzpMethod] = useState<RazorpayPreferredMethod | null>(null);
+  const [selectedUpiApp, setSelectedUpiApp] = useState<RazorpayUpiPreference>('all');
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStatus, setProcessingStatus] = useState<string>('');
 
@@ -584,14 +638,103 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
           </View>
 
           {selectedMethod === 'razorpay' && (
-            <View style={styles.razorpayPerksBox}>
-              <View style={styles.perkRow}>
-                <CheckCircle2 size={14} color="#006b2c" />
-                <Text style={styles.perkText}>Instant Order Confirmation & Cold-Chain Priority</Text>
+            <View style={styles.razorpayMethodsContainer}>
+              <View style={styles.rzpMethodsHeader}>
+                <Text style={styles.rzpMethodsHeading}>Choose Razorpay Payment Method</Text>
+                <Text style={styles.rzpMethodsHint}>
+                  {selectedRzpMethod ? METHOD_SHORT_LABELS[selectedRzpMethod] : 'All Options'}
+                </Text>
               </View>
-              <View style={styles.perkRow}>
-                <ShieldCheck size={14} color="#006b2c" />
-                <Text style={styles.perkText}>100% Secure 256-bit Bank-Grade Encryption</Text>
+
+              <View style={styles.rzpMethodList}>
+                {RAZORPAY_PAYMENT_METHODS.map((option) => {
+                  const isActive = selectedRzpMethod === option.id;
+                  const renderOptionIcon = () => {
+                    const iconColor = isActive ? '#006b2c' : '#475569';
+                    if (option.id === 'upi') return <Smartphone size={18} color={iconColor} />;
+                    if (option.id === 'card') return <CreditCard size={18} color={iconColor} />;
+                    if (option.id === 'netbanking') return <Landmark size={18} color={iconColor} />;
+                    return <Wallet size={18} color={iconColor} />;
+                  };
+
+                  return (
+                    <View
+                      key={option.id}
+                      style={[styles.rzpOptionCard, isActive && styles.rzpOptionCardActive]}
+                    >
+                      <TouchableOpacity
+                        style={styles.rzpOptionRow}
+                        activeOpacity={0.85}
+                        onPress={() => {
+                          setSelectedRzpMethod((prev) => (prev === option.id ? null : option.id));
+                          if (option.id === 'upi' && !selectedUpiApp) {
+                            setSelectedUpiApp('all');
+                          }
+                        }}
+                      >
+                        <View style={[styles.rzpOptionIconBox, isActive && styles.rzpOptionIconBoxActive]}>
+                          {renderOptionIcon()}
+                        </View>
+                        <View style={styles.rzpOptionInfo}>
+                          <View style={styles.rzpOptionTitleRow}>
+                            <Text style={[styles.rzpOptionTitle, isActive && styles.rzpOptionTitleActive]}>
+                              {option.title}
+                            </Text>
+                            {option.badge ? (
+                              <View style={styles.rzpBadge}>
+                                <Text style={styles.rzpBadgeText}>{option.badge}</Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={styles.rzpOptionSubtitle}>{option.subtitle}</Text>
+                        </View>
+                        <View style={[styles.rzpRadio, isActive && styles.rzpRadioActive]}>
+                          {isActive && <View style={styles.rzpRadioInner} />}
+                        </View>
+                      </TouchableOpacity>
+
+                      {option.id === 'upi' && isActive && (
+                        <View style={styles.upiChipSection}>
+                          <Text style={styles.upiChipLabel}>
+                            UPI preference inside Razorpay (launches only after tapping Pay):
+                          </Text>
+                          <View style={styles.upiChipGrid}>
+                            {UPI_APP_OPTIONS.map((upiOpt) => {
+                              const upiActive = selectedUpiApp === upiOpt.id;
+                              return (
+                                <TouchableOpacity
+                                  key={upiOpt.id}
+                                  style={[styles.upiChip, upiActive && styles.upiChipActive]}
+                                  activeOpacity={0.85}
+                                  onPress={() => setSelectedUpiApp(upiOpt.id)}
+                                >
+                                  <Text style={[styles.upiChipText, upiActive && styles.upiChipTextActive]}>
+                                    {upiOpt.label}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+
+              <View style={styles.razorpayPerksBox}>
+                <View style={styles.perkRow}>
+                  <CheckCircle2 size={14} color="#006b2c" />
+                  <Text style={styles.perkText}>
+                    {selectedRzpMethod
+                      ? `Selected ${METHOD_SHORT_LABELS[selectedRzpMethod]} • Opens inside Razorpay Standard Checkout`
+                      : 'Tap a method above or tap Pay Securely to view all options in Razorpay'}
+                  </Text>
+                </View>
+                <View style={styles.perkRow}>
+                  <ShieldCheck size={14} color="#006b2c" />
+                  <Text style={styles.perkText}>100% Secure 256-bit Bank-Grade Encryption</Text>
+                </View>
               </View>
             </View>
           )}
@@ -658,7 +801,11 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
       {/* Bottom Action Bar */}
       <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 14) }]}>
         <View style={styles.bottomBarLeft}>
-          <Text style={styles.bottomTotalLabel}>Total Amount</Text>
+          <Text style={styles.bottomTotalLabel}>
+            {selectedMethod === 'razorpay' && selectedRzpMethod
+              ? `Via ${METHOD_SHORT_LABELS[selectedRzpMethod]}`
+              : 'Total Amount'}
+          </Text>
           <Text style={styles.bottomTotalValue}>₹{finalPayableAmount}</Text>
         </View>
 
@@ -677,14 +824,16 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
             </View>
           ) : selectedMethod === 'razorpay' ? (
             <>
-              <Lock size={18} color="#ffffff" />
-              <Text style={styles.payBtnText}>Pay Securely with Razorpay</Text>
+              <Lock size={17} color="#ffffff" />
+              <Text style={styles.payBtnText}>
+                {`Pay Securely ₹${finalPayableAmount}`}
+              </Text>
               <ArrowRight size={16} color="#ffffff" />
             </>
           ) : (
             <>
               <CheckCircle2 size={18} color="#ffffff" />
-              <Text style={styles.payBtnText}>Confirm Place Order (COD)</Text>
+              <Text style={styles.payBtnText}>{`Place Order (COD) • ₹${finalPayableAmount}`}</Text>
             </>
           )}
         </TouchableOpacity>
@@ -694,6 +843,8 @@ export const PaymentMethodScreen: React.FC<PaymentMethodScreenProps> = ({
       <RazorpayCheckoutModal
         visible={showRazorpayModal}
         orderData={razorpayOrder}
+        preferredMethod={selectedRzpMethod}
+        upiPreference={selectedUpiApp}
         onSuccess={handleRazorpaySuccess}
         onDismiss={handleRazorpayDismiss}
         onFailure={handleRazorpayFailure}
@@ -886,6 +1037,154 @@ const styles = StyleSheet.create({
     height: 12,
     borderRadius: 6,
     backgroundColor: '#006b2c',
+  },
+  razorpayMethodsContainer: {
+    marginTop: 14,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: '#f1f5f9',
+  },
+  rzpMethodsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  rzpMethodsHeading: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#0f172a',
+  },
+  rzpMethodsHint: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#006b2c',
+    backgroundColor: '#ecfdf5',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  rzpMethodList: {
+    gap: 8,
+  },
+  rzpOptionCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    backgroundColor: '#f8fafc',
+    padding: 11,
+  },
+  rzpOptionCardActive: {
+    borderColor: '#006b2c',
+    backgroundColor: '#f0fdf4',
+  },
+  rzpOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  rzpOptionIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rzpOptionIconBoxActive: {
+    borderColor: '#a7f3d0',
+    backgroundColor: '#ecfdf5',
+  },
+  rzpOptionInfo: {
+    flex: 1,
+  },
+  rzpOptionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  rzpOptionTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  rzpOptionTitleActive: {
+    color: '#006b2c',
+  },
+  rzpBadge: {
+    backgroundColor: '#dcfce7',
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 5,
+  },
+  rzpBadgeText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#166534',
+  },
+  rzpOptionSubtitle: {
+    fontSize: 11,
+    color: '#64748b',
+    marginTop: 2,
+  },
+  rzpRadio: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    borderWidth: 1.5,
+    borderColor: '#cbd5e1',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#ffffff',
+  },
+  rzpRadioActive: {
+    borderColor: '#006b2c',
+  },
+  rzpRadioInner: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#006b2c',
+  },
+  upiChipSection: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#dcfce7',
+  },
+  upiChipLabel: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#166534',
+    marginBottom: 8,
+  },
+  upiChipGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  upiChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#bbf7d0',
+  },
+  upiChipActive: {
+    backgroundColor: '#006b2c',
+    borderColor: '#006b2c',
+  },
+  upiChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#166534',
+  },
+  upiChipTextActive: {
+    color: '#ffffff',
   },
   razorpayPerksBox: {
     marginTop: 12,

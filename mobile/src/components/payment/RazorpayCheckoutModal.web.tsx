@@ -8,12 +8,19 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { X, ShieldCheck, Lock, RefreshCw } from 'lucide-react-native';
-import { RazorpayOrderResponse } from '../../types/payment';
+import {
+  RazorpayOrderResponse,
+  RazorpayPreferredMethod,
+  RazorpayUpiPreference,
+} from '../../types/payment';
+import { buildRazorpayCheckoutOptions } from '../../utils/razorpayCheckoutOptions';
 import { loadRazorpayWebSdk, observeRazorpayWebCheckoutReady } from '../../utils/razorpayWebSdk';
 
 interface RazorpayCheckoutModalProps {
   visible: boolean;
   orderData: RazorpayOrderResponse | null;
+  preferredMethod?: RazorpayPreferredMethod | null;
+  upiPreference?: RazorpayUpiPreference;
   onSuccess: (response: {
     razorpay_payment_id: string;
     razorpay_order_id: string;
@@ -35,6 +42,8 @@ export const RazorpayNativeWarmup: React.FC<{ active?: boolean }> = () => null;
 export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   visible,
   orderData,
+  preferredMethod = null,
+  upiPreference = 'all',
   onSuccess,
   onDismiss,
   onFailure,
@@ -90,6 +99,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
       if (settledRef.current) return;
 
       const amountInPaise = orderData.amount_in_paise || Math.round(orderData.amount * 100);
+      const builtOptions = buildRazorpayCheckoutOptions(orderData, preferredMethod, upiPreference);
 
       const options = {
         key: orderData.key_id,
@@ -99,11 +109,8 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
         description: `Order ${orderData.freshcart_order_id}`,
         order_id: orderData.razorpay_order_id,
         image: 'https://cdn-icons-png.flaticon.com/512/3724/3724720.png',
-        prefill: {
-          name: orderData.customer?.name || 'Customer',
-          email: orderData.customer?.email || 'customer@freshcart.com',
-          contact: orderData.customer?.phone || '9999999999',
-        },
+        prefill: builtOptions.prefill,
+        ...(builtOptions.config ? { config: builtOptions.config } : {}),
         theme: {
           color: '#006b2c',
         },
@@ -155,7 +162,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
       setSdkState('error');
       setErrorMessage(err?.message || 'Unable to launch Razorpay Checkout.');
     }
-  }, [visible, orderData, closeActiveInstance]);
+  }, [visible, orderData, preferredMethod, upiPreference, closeActiveInstance]);
 
   useEffect(() => {
     if (visible && orderData) {

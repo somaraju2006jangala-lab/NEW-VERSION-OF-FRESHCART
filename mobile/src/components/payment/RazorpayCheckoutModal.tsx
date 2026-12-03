@@ -12,11 +12,18 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { X, ShieldCheck, Lock } from 'lucide-react-native';
-import { RazorpayOrderResponse } from '../../types/payment';
+import {
+  RazorpayOrderResponse,
+  RazorpayPreferredMethod,
+  RazorpayUpiPreference,
+} from '../../types/payment';
+import { buildRazorpayCheckoutOptions } from '../../utils/razorpayCheckoutOptions';
 
 interface RazorpayCheckoutModalProps {
   visible: boolean;
   orderData: RazorpayOrderResponse | null;
+  preferredMethod?: RazorpayPreferredMethod | null;
+  upiPreference?: RazorpayUpiPreference;
   onSuccess: (response: {
     razorpay_payment_id: string;
     razorpay_order_id: string;
@@ -24,6 +31,43 @@ interface RazorpayCheckoutModalProps {
   }) => void;
   onDismiss: () => void;
   onFailure: (error: any) => void;
+}
+
+const EXTERNAL_PAYMENT_SCHEMES = [
+  'upi://',
+  'tez://',
+  'gpay://',
+  'phonepe://',
+  'paytmmp://',
+  'bhim://',
+  'credpay://',
+  'amazonpay://',
+  'intent://',
+];
+
+function parseExternalPaymentUrl(rawUrl: string): {
+  primaryUrl: string;
+  fallbackUrl?: string;
+  scheme: string;
+} {
+  const lower = rawUrl.toLowerCase();
+  const matchedScheme = EXTERNAL_PAYMENT_SCHEMES.find((s) => lower.startsWith(s)) || '';
+  if (!lower.startsWith('intent://')) {
+    return { primaryUrl: rawUrl, scheme: matchedScheme.replace('://', '') || 'external' };
+  }
+
+  // Convert Android intent://pay?...#Intent;scheme=upi;package=...;end safely in case Linking.openURL(intent://) fails in Expo Go
+  const hashIdx = rawUrl.indexOf('#Intent;');
+  const basePart = hashIdx >= 0 ? rawUrl.slice('intent://'.length, hashIdx) : rawUrl.slice('intent://'.length);
+  const metaPart = hashIdx >= 0 ? rawUrl.slice(hashIdx + '#Intent;'.length) : '';
+  const schemeMatch = metaPart.match(/(?:^|;)scheme=([^;]+)/i);
+  const targetScheme = schemeMatch?.[1] ? schemeMatch[1].trim() : 'upi';
+
+  return {
+    primaryUrl: rawUrl,
+    fallbackUrl: `${targetScheme}://${basePart}`,
+    scheme: targetScheme,
+  };
 }
 
 const PREWARM_HTML = `
@@ -82,6 +126,8 @@ export const RazorpayNativeWarmup: React.FC<{ active?: boolean }> = ({ active = 
 export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   visible,
   orderData,
+  preferredMethod = null,
+  upiPreference = 'all',
   onSuccess,
   onDismiss,
   onFailure,
@@ -90,6 +136,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   const webViewRef = useRef<any>(null);
   const webViewMountAtRef = useRef<number>(0);
   const webViewLoadStartAtRef = useRef<number>(0);
+  const userTouchedWebViewRef = useRef<boolean>(false);
 
   const amountInPaise = orderData
     ? orderData.amount_in_paise || Math.round(orderData.amount * 100)
@@ -98,13 +145,18 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   const orderCurrency = orderData?.currency || 'INR';
   const fcOrderId = orderData?.freshcart_order_id || '';
   const rzpOrderId = orderData?.razorpay_order_id || '';
-  const custName = orderData?.customer?.name || 'Customer';
-  const custEmail = orderData?.customer?.email || 'customer@freshcart.com';
-  const custPhone = orderData?.customer?.phone || '9999999999';
+
+  const builtOptions = useMemo(
+    () =>
+      orderData
+        ? buildRazorpayCheckoutOptions(orderData, preferredMethod, upiPreference)
+        : null,
+    [orderData, preferredMethod, upiPreference]
+  );
 
   // Memoize HTML and WebView source by order identity so parent state re-renders never remount WebView
   const htmlContent = useMemo(() => {
-    if (!rzpOrderId || !orderKeyId) return '';
+    if (!rzpOrderId || !orderKeyId || !builtOptions) return '';
     return `
     <!DOCTYPE html>
     <html>
@@ -352,11 +404,8 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
               description: ${JSON.stringify(`Order ${fcOrderId}`)},
               order_id: ${JSON.stringify(rzpOrderId)},
               image: "https://cdn-icons-png.flaticon.com/512/3724/3724720.png",
-              prefill: {
-                name: ${JSON.stringify(custName)},
-                email: ${JSON.stringify(custEmail)},
-                contact: ${JSON.stringify(custPhone)}
-              },
+              prefill: ${JSON.stringify(builtOptions.prefill)},
+              ${builtOptions.config ? `config: ${JSON.stringify(builtOptions.config)},` : ''}
               theme: {
                 color: "#006b2c"
               },
@@ -403,32 +452,54 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
     </body>
     </html>
   `;
-  }, [rzpOrderId, fcOrderId, orderKeyId, amountInPaise, orderCurrency, custName, custEmail, custPhone]);
+  }, [rzpOrderId, fcOrderId, orderKeyId, amountInPaise, orderCurrency, builtOptions]);
 
   const webViewSource = useMemo(
     () => ({ html: htmlContent, baseUrl: 'https://checkout.razorpay.com' }),
     [htmlContent]
   );
 
-  const handleShouldStartLoadWithRequest = useCallback((request: any) => {
-    const url = String(request?.url || '');
-    if (!url || url.startsWith('http://') || url.startsWith('https://') || url === 'about:blank') {
-      return true;
-    }
-    // Launch external UPI / banking apps cleanly on Android/iOS (upi://, tez://, phonepe://, paytmmp://, etc.)
-    webViewRef.current?.injectJavaScript('window.__hideConnectingOverlay && window.__hideConnectingOverlay("external_upi_intent"); true;');
-    Linking.openURL(url).catch(() => {
-      console.warn('[RazorpayModal] Unable to open external payment app scheme.');
-    });
-    return false;
-  }, []);
+  const handleShouldStartLoadWithRequest = useCallback(
+    (request: any) => {
+      const url = String(request?.url || '');
+      if (!url || url.startsWith('http://') || url.startsWith('https://') || url === 'about:blank') {
+        return true;
+      }
+
+      const parsed = parseExternalPaymentUrl(url);
+      // Do not allow unsolicited UPI intent app-picker redirects on initial checkout boot unless the user explicitly chose UPI or interacted inside the checkout WebView
+      if (preferredMethod !== 'upi' && !userTouchedWebViewRef.current) {
+        console.warn('[RazorpayDiag][WebView] Prevented unsolicited external payment app launch before user selection:', {
+          scheme: parsed.scheme,
+          preferredMethod: preferredMethod || 'all',
+        });
+        return false;
+      }
+
+      // Launch external UPI / banking apps cleanly on Android/iOS (upi://, tez://, phonepe://, paytmmp://, intent://, etc.)
+      webViewRef.current?.injectJavaScript('window.__hideConnectingOverlay && window.__hideConnectingOverlay("external_upi_intent"); true;');
+      Linking.openURL(parsed.primaryUrl).catch(() => {
+        if (parsed.fallbackUrl) {
+          return Linking.openURL(parsed.fallbackUrl).catch(() => {
+            console.warn('[RazorpayModal] Unable to open external payment app scheme:', parsed.scheme);
+          });
+        }
+        console.warn('[RazorpayModal] Unable to open external payment app scheme:', parsed.scheme);
+      });
+      return false;
+    },
+    [preferredMethod]
+  );
 
   useEffect(() => {
     if (!visible) {
       webViewMountAtRef.current = 0;
       webViewLoadStartAtRef.current = 0;
+      userTouchedWebViewRef.current = false;
+    } else {
+      userTouchedWebViewRef.current = false;
     }
-  }, [visible]);
+  }, [visible, rzpOrderId]);
 
   if (!visible || !orderData || Platform.OS === 'web') {
     return null;
@@ -539,7 +610,12 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
         </View>
 
         {/* In-App WebView (progressive rendering without startInLoadingState overlay blocking iframe) */}
-        <View style={styles.webViewWrapper}>
+        <View
+          style={styles.webViewWrapper}
+          onTouchStartCapture={() => {
+            userTouchedWebViewRef.current = true;
+          }}
+        >
           <WebView
             ref={webViewRef}
             key={orderData.razorpay_order_id}
